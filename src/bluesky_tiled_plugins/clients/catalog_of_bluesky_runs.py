@@ -135,7 +135,7 @@ class CatalogOfBlueskyRuns(Container):
                 return self._lookup_by_partial_uid(key)
             try:
                 return self._lookup_by_partial_uid(key)
-            except ValueError:
+            except (ValueError, KeyError):
                 # The key is too short to be a partial uid, or more than one
                 # run starts with it. It may still be the whole key of some
                 # child node that is not keyed by a UUID4, as nothing actually
