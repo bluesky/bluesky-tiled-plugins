@@ -121,14 +121,40 @@ class CatalogOfBlueskyRuns(Container):
         # some "magic" here that is helpful in an interactive setting.
         if isinstance(key, str):
             # CASE 1: Interpret key as a uid or partial uid.
+            # A uid from bluesky is a UUID4, 36 characters, so the length
+            # tells which it is, and the matching lookup is tried first: one
+            # request in either case. The other lookup is only a fallback, to
+            # keep keys that are not UUID4s reachable.
             if len(key) == 36:
                 # This looks like a full uid. Try direct lookup first.
                 try:
                     return super().__getitem__(key)
                 except KeyError:
-                    # Fall back to partial uid lookup below.
+                    # It may be the first 36 characters of a longer key.
                     pass
-            return self._lookup_by_partial_uid(key)
+                return self._lookup_by_partial_uid(key)
+            try:
+                return self._lookup_by_partial_uid(key)
+            except (ValueError, KeyError) as error:
+                # The key is too short to be a partial uid, or more than one
+                # run starts with it. It may still be the whole key of some
+                # child node that is not keyed by a UUID4, as nothing actually
+                # enforces that all children of a CatalogOfBlueskyRuns adhere
+                # to UUID4 keys. Thus, we fall back to resolve a key like
+                # "scan1" beside "scan10". (An empty key is not looked
+                # up: it would fetch this catalog itself.)
+                # When the search matched on the node key (KeyLike), no match
+                # also means no such key, and the KeyError stands. The other queries
+                # match on the `start.uid` metadata; a child node that is not a Bluesky
+                # run does not have it, so no match there says nothing about the key.
+                searched_key = self.is_sql and self._supports_key_like
+                conclusive = searched_key and isinstance(error, KeyError)
+                if key.strip("/") and not conclusive:
+                    try:
+                        return super().__getitem__(key)
+                    except KeyError:
+                        pass
+                raise
         if isinstance(key, numbers.Integral):
             if key > 0:
                 # CASE 2: Interpret key as a scan_id.
