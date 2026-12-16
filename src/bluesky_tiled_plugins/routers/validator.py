@@ -1,6 +1,7 @@
 import re
 from typing import Optional
 
+import anyio
 import pydantic
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
 from sqlalchemy import select
@@ -29,6 +30,11 @@ from ..writing.validator import (
     StructureValidationException,
     validate_data_source,
 )
+
+# The data sources of a run are validated concurrently, each opening its files in a
+# worker thread. Keep well below the default limit of 40 threads, which the server
+# shares with all other requests.
+MAX_CONCURRENT_VALIDATIONS = 4
 
 router = APIRouter()
 
@@ -126,30 +132,36 @@ async def validate_entry(
     ignore_errors = ignore_errors or []
     nodes = await _data_nodes(entry)
 
+    # Validating a data source opens every one of its files, which can take a long
+    # time: this is done for all data sources concurrently, in worker threads, to keep
+    # the event loop free to serve other requests (including the health checks of the
+    # server). Database access stays sequential: a SQLite catalog may have a single
+    # connection, which concurrent sessions can not share.
     jobs = [
         (index, data_source)
         for index, (_, _, node) in enumerate(nodes)
         for data_source in await node.data_sources(include_assets=True)
         if data_source.management == Management.external
     ]
-    outcomes = []
-    for index, data_source in jobs:
-        node = nodes[index][2]
-        try:
-            # Validating a data source opens every one of its files, which can take a
-            # long time; it is done in a worker thread to keep the event loop free to
-            # serve other requests (including the health checks of the server).
-            outcomes.append(
-                await ensure_awaitable(
+    outcomes = [None] * len(jobs)
+    limiter = anyio.Semaphore(MAX_CONCURRENT_VALIDATIONS)
+
+    async def validate(job, node, data_source):
+        async with limiter:
+            try:
+                outcomes[job] = await ensure_awaitable(
                     validate_data_source,
                     data_source,
                     fix_errors=fix,
                     metadata=node.metadata(),
                     adapters_by_mimetype=node.context.adapters_by_mimetype,
                 )
-            )
-        except Exception as e:
-            outcomes.append(e)
+            except Exception as e:
+                outcomes[job] = e
+
+    async with anyio.create_task_group() as tg:
+        for job, (index, data_source) in enumerate(jobs):
+            tg.start_soon(validate, job, nodes[index][2], data_source)
 
     notes, fixed = [], set()
     for (index, data_source), outcome in zip(jobs, outcomes):
