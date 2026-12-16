@@ -403,6 +403,7 @@ def test_validate_remote_stream_and_data_key(
             {"keys": ["det-key1", "det-key2"]},
             ["/primary/det-key1", "/primary/det-key2"],
         ),
+        ("primary", {"keys": "det-key2"}, ["/primary/det-key2"]),  # A single data key
     ],
 )
 def test_validate_run_stream_or_data_keys(
@@ -433,18 +434,44 @@ def test_validate_run_stream_or_data_keys(
     assert any("Fixed shape mismatch" in note for note in client[uid].metadata["notes"])
 
 
-def test_validate_stream_unsupported_by_server(client, invalid_run_uid, monkeypatch):
-    """An older server can not validate a stream; the client does not do it instead."""
-    post = client.context.http_client.post
+@pytest.mark.filterwarnings("ignore:Fixed:UserWarning")
+def test_validate_handles_server_responses(client, invalid_run_uid, monkeypatch):
+    """The clients report what the server responds, without validating themselves."""
+    uid, prefix = invalid_run_uid, f"/custom/validate/{invalid_run_uid}"
+    responses, post = {}, client.context.http_client.post
 
-    def rejecting_post(url, *args, **kwargs):
-        if httpx2.URL(url).path.startswith("/custom/validate/"):
-            return httpx2.Response(400, request=httpx2.Request("POST", url))
-        return post(url, *args, **kwargs)
+    def fake_post(url, *args, **kwargs):
+        if not (path := httpx2.URL(url).path).startswith(prefix):
+            return post(url, *args, **kwargs)
+        status_code, content = responses[path.removeprefix(prefix)]
+        request = httpx2.Request("POST", url)
+        return httpx2.Response(status_code, json=content, request=request)
 
-    monkeypatch.setattr(client.context.http_client, "post", rejecting_post)
-    stream = client[invalid_run_uid]["primary"]
+    monkeypatch.setattr(client.context.http_client, "post", fake_post)
+    run, stream = client[uid], client[uid]["primary"]
 
-    assert stream.validate() is False
+    # An older server can not validate a stream; the client does not do it instead
+    responses["/primary"] = (400, None)
+    with pytest.warns(UserWarning, match="status code 400"):
+        assert stream.validate() is False
     with pytest.raises(ValidationException, match="status code 400"):
         stream.validate(raise_on_error=True)
+    with pytest.raises(ValueError, match="No data keys"):
+        stream.validate(keys=[])
+
+    # The notes on the data keys validated before a failure are not lost,
+    # and are not duplicated by repeated validation
+    responses["/primary/det-key2"] = (200, {"valid": True, "notes": ["Fixed key2"]})
+    responses["/primary/det-key1"] = (500, None)
+    for _ in range(2):
+        with pytest.warns(UserWarning, match="status code 500"):
+            assert stream.validate(keys=["det-key2", "det-key1"]) is False
+        assert client[uid].metadata["notes"] == ["Fixed key2"]
+    with pytest.raises(ValidationException, match="status code 500"):
+        stream.validate(keys=["det-key2", "det-key1"], raise_on_error=True)
+
+    # The same for the notes of the complete run
+    responses[""] = (200, {"valid": True, "notes": ["Fixed key2", "Fixed run"]})
+    for _ in range(2):
+        assert run.validate() is True
+        assert client[uid].metadata["notes"] == ["Fixed key2", "Fixed run"]

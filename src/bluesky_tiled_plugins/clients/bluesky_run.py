@@ -12,7 +12,7 @@ from tiled.client.container import Container
 from tiled.client.utils import handle_error, retry_context
 from tiled.type_aliases import JSON_ITEM
 
-from ._common import IPYTHON_METHODS, request_validation
+from ._common import IPYTHON_METHODS, request_validation, write_validation_notes
 from .bluesky_event_stream import BlueskyEventStreamV2SQL
 from .document import (
     DatumPage,
@@ -519,10 +519,7 @@ class BlueskyRunV3(_BlueskyRunSQL):
                     warnings.warn(note, stacklevel=2)
 
                 if notes and write_notes:
-                    existing_notes = self.metadata.get("notes", [])
-                    self.update_metadata(
-                        {"notes": existing_notes + notes}, drop_revision=True
-                    )
+                    write_validation_notes(self, notes)
             elif raise_on_error:
                 msg = "Remote validation failed: " + "; ".join(notes)
                 raise ValidationException(msg, self.item["id"])

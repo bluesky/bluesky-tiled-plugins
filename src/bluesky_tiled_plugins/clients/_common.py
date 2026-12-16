@@ -23,3 +23,12 @@ def request_validation(node, fix_errors, try_reading, ignore_errors):
                 content=safe_json_dump({"ignore_errors": ignore_errors}),
             )
     return response
+
+
+def write_validation_notes(run, notes):
+    """Append the notes to the metadata of the run, skipping the ones already there."""
+    existing_notes = list(run.metadata.get("notes", []))
+    # Preserve order, drop duplicates so repeat validation is idempotent.
+    merged_notes = list(dict.fromkeys(existing_notes + notes))
+    if merged_notes != existing_notes:
+        run.update_metadata({"notes": merged_notes}, drop_revision=True)

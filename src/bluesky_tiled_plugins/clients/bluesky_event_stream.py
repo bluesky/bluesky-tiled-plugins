@@ -13,7 +13,7 @@ from tiled.utils import DictView, OneShotCachedMap, Sentinel, node_repr
 
 from ..exporters import build_descriptor_docs
 from ..writing.validator import ValidationException
-from ._common import IPYTHON_METHODS, request_validation
+from ._common import IPYTHON_METHODS, request_validation, write_validation_notes
 
 DATAVALUES = Sentinel("DATAVALUES")
 TIMESTAMPS = Sentinel("TIMESTAMPS")
@@ -415,11 +415,15 @@ class BlueskyEventStreamV3(BlueskyEventStream, CompositeClient):
         This is done by the server, and allows to validate a large BlueskyRun
         piecemeal, instead of in a single long request (see `BlueskyRun.validate`).
         Unlike for a complete run, there is no fallback to validation by the client
-        if the server does not support it.
+        if the server does not support it: a warning is issued (or an exception is
+        raised, see `raise_on_error`) if the server fails to validate the data.
+
+        Validation stops at the first data key that fails; the notes on the data keys
+        validated (and fixed) before it are still recorded.
 
         Parameters
         ----------
-        keys : list of str, optional
+        keys : str or list of str, optional
             Names of the data keys of this stream to validate, one request each. Only
             the keys kept as separate arrays (e.g. those with external data) and the
             table of "internal" data can be named. By default, the complete stream is
@@ -446,38 +450,51 @@ class BlueskyEventStreamV3(BlueskyEventStream, CompositeClient):
             True if the data structure is valid and reading succeeded, False otherwise.
         """
 
+        if isinstance(keys, str):
+            keys = [keys]
+        if keys is not None and not keys:
+            raise ValueError(
+                "No data keys to validate; omit `keys` to validate the complete stream."
+            )
         nodes = [self] if keys is None else [self.base[key] for key in keys]
 
-        notes = []
+        # Stop at the first failure, but report it only after recording the notes
+        # of the data keys validated before it: their fixes are already applied.
+        notes, failure, cause = [], None, None
         for node in nodes:
             response = request_validation(node, fix_errors, try_reading, ignore_errors)
             try:
                 content = handle_error(response).json()
             except httpx2.HTTPStatusError as e:
-                if raise_on_error:
-                    msg = (
-                        "Remote validation request failed with status code "
-                        f"{response.status_code}: {response.text}"
-                    )
-                    raise ValidationException(msg, self._run.item["id"]) from e
-                return False
+                cause = e
+                failure = (
+                    "Remote validation request failed with status code "
+                    f"{response.status_code}: {response.text}"
+                )
+                break
 
             if not content.get("valid"):
-                if raise_on_error:
-                    msg = "Remote validation failed: " + "; ".join(
-                        content.get("notes", [])
-                    )
-                    raise ValidationException(msg, self._run.item["id"])
-                return False
+                failure = "Remote validation failed: " + "; ".join(
+                    content.get("notes", [])
+                )
+                break
 
             notes.extend(content.get("notes", []))
+
+        run = self._run if failure or (notes and write_notes) else None
+
+        if notes and write_notes:
+            write_validation_notes(run, notes)
 
         for note in notes:
             warnings.warn(note, stacklevel=2)
 
-        if notes and write_notes:
-            run = self._run
-            existing_notes = run.metadata.get("notes", [])
-            run.update_metadata({"notes": existing_notes + notes}, drop_revision=True)
+        if failure:
+            if raise_on_error:
+                raise ValidationException(failure, run.item["id"]) from cause
+            if cause is not None:
+                # The data was not found invalid: the server could not validate it
+                warnings.warn(failure, stacklevel=2)
+            return False
 
         return True
