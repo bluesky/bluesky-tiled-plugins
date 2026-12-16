@@ -8,4 +8,5 @@ Practical step-by-step guides and more advanced examples.
 
 how-to/deploy
 how-to/exporters
+how-to/tracing
 ```
