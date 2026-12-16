@@ -64,6 +64,17 @@ def _iter_json_seq(byte_chunks):
         yield item["name"], _document_types[item["name"]](item["doc"])
 
 
+def _validate_by_client(run, **kwargs):
+    """Backcompatibility: a server without the validation endpoint; validate by the
+    client itself (multiple round-trips, but better than nothing)."""
+    warnings.warn(
+        "Tiled server does not support remote validation. "
+        "Attempting to validate the data structure by the client.",
+        stacklevel=4,
+    )
+    return validate(run, **kwargs)
+
+
 class BlueskyRun(Container):
     _ipython_display_ = None
     _repr_mimebundle_ = None
@@ -505,31 +516,17 @@ class BlueskyRunV3(_BlueskyRunSQL):
             True if the data structure is valid and reading succeeded, False otherwise.
         """
 
-        def validate_by_client():
-            # Backcompatibility: a server without the validation endpoint; validate
-            # by the client itself (multiple round-trips, but better than nothing)
-            warnings.warn(
-                "Tiled server does not support remote validation. "
-                "Attempting to validate the data structure by the client.",
-                stacklevel=3,
-            )
-            return validate(
-                self,
-                fix_errors=fix_errors,
-                try_reading=try_reading,
-                raise_on_error=raise_on_error,
-                ignore_errors=ignore_errors,
-                write_notes=write_notes,
-            )
-
-        return validate_remotely(
-            self.context,
-            [self.uri],
-            lambda: self,
+        kwargs = dict(
             fix_errors=fix_errors,
             try_reading=try_reading,
             raise_on_error=raise_on_error,
             ignore_errors=ignore_errors,
             write_notes=write_notes,
-            unsupported=validate_by_client,
+        )
+        return validate_remotely(
+            self.context,
+            [self.uri],
+            lambda: self,
+            unsupported=functools.partial(_validate_by_client, self, **kwargs),
+            **kwargs,
         )
