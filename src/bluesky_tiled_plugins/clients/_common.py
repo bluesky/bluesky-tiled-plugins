@@ -8,6 +8,7 @@ from tiled.client.utils import (
 )
 from tiled.utils import safe_json_dump
 
+from ..tracing import tracer
 from ..writing.validator import ValidationException, ValidationIncomplete
 
 # There are methods that IPython will try to call.
@@ -78,9 +79,18 @@ def validate_remotely(
     notes, failure, cause, incomplete = [], None, None, False
     for uri in uris:
         try:
-            response = request_validation(
-                context, uri, fix_errors, try_reading, ignore_errors
-            )
+            # A request that fails is recorded as an error of the span
+            with tracer.start_as_current_span(
+                "btp.validate",
+                attributes={
+                    "btp.validate.path": uri.rsplit("/api/v1/metadata/", 1)[-1],
+                    "btp.validate.fix": fix_errors,
+                    "btp.validate.read": try_reading,
+                },
+            ):
+                response = request_validation(
+                    context, uri, fix_errors, try_reading, ignore_errors
+                )
         except httpx2.TransportError as e:
             cause, incomplete = e, True
             failure = (

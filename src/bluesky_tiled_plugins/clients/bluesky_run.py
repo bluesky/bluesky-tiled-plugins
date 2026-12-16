@@ -11,6 +11,7 @@ from tiled.client.container import Container
 from tiled.client.utils import handle_error, retry_context
 from tiled.type_aliases import JSON_ITEM
 
+from ..tracing import tracer
 from ._common import IPYTHON_METHODS, validate_remotely
 from .bluesky_event_stream import BlueskyEventStreamV2SQL
 from .document import (
@@ -402,7 +403,11 @@ class _BlueskyRunSQL(BlueskyRun):
             )
 
         with io.BytesIO() as buffer:
-            self.export(buffer, format="application/json-seq")
+            with tracer.start_as_current_span(
+                "btp.run.documents",
+                attributes={"btp.run.uid": self.item["id"]},
+            ):
+                self.export(buffer, format="application/json-seq")
             buffer.seek(0)
             yield from _iter_json_seq(buffer)
 
