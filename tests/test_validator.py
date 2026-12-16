@@ -470,7 +470,10 @@ def test_validate_handles_server_responses(client, invalid_run_uid, monkeypatch)
     with pytest.raises(ValidationException, match="status code 500"):
         stream.validate(keys=["det-key2", "det-key1"], raise_on_error=True)
 
-    # The same for the notes of the complete run
+    # The same for the complete run
+    responses[""] = (500, None)
+    with pytest.warns(UserWarning, match="status code 500"):
+        assert run.validate() is False
     responses[""] = (200, {"valid": True, "notes": ["Fixed key2", "Fixed run"]})
     for _ in range(2):
         assert run.validate() is True

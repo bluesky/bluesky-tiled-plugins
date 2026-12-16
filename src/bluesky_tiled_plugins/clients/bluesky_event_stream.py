@@ -3,17 +3,14 @@ import keyword
 import warnings
 from collections import defaultdict
 
-import httpx2
 import numpy
 import xarray
 from tiled.client.composite import CompositeClient
 from tiled.client.container import DEFAULT_STRUCTURE_CLIENT_DISPATCH, Container
-from tiled.client.utils import handle_error
 from tiled.utils import DictView, OneShotCachedMap, Sentinel, node_repr
 
 from ..exporters import build_descriptor_docs
-from ..writing.validator import ValidationException
-from ._common import IPYTHON_METHODS, request_validation, write_validation_notes
+from ._common import IPYTHON_METHODS, validate_remotely
 
 DATAVALUES = Sentinel("DATAVALUES")
 TIMESTAMPS = Sentinel("TIMESTAMPS")
@@ -456,45 +453,15 @@ class BlueskyEventStreamV3(BlueskyEventStream, CompositeClient):
             raise ValueError(
                 "No data keys to validate; omit `keys` to validate the complete stream."
             )
-        nodes = [self] if keys is None else [self.base[key] for key in keys]
+        uris = [self.uri] if keys is None else [f"{self.uri}/{key}" for key in keys]
 
-        # Stop at the first failure, but report it only after recording the notes
-        # of the data keys validated before it: their fixes are already applied.
-        notes, failure, cause = [], None, None
-        for node in nodes:
-            response = request_validation(node, fix_errors, try_reading, ignore_errors)
-            try:
-                content = handle_error(response).json()
-            except httpx2.HTTPStatusError as e:
-                cause = e
-                failure = (
-                    "Remote validation request failed with status code "
-                    f"{response.status_code}: {response.text}"
-                )
-                break
-
-            if not content.get("valid"):
-                failure = "Remote validation failed: " + "; ".join(
-                    content.get("notes", [])
-                )
-                break
-
-            notes.extend(content.get("notes", []))
-
-        run = self._run if failure or (notes and write_notes) else None
-
-        if notes and write_notes:
-            write_validation_notes(run, notes)
-
-        for note in notes:
-            warnings.warn(note, stacklevel=2)
-
-        if failure:
-            if raise_on_error:
-                raise ValidationException(failure, run.item["id"]) from cause
-            if cause is not None:
-                # The data was not found invalid: the server could not validate it
-                warnings.warn(failure, stacklevel=2)
-            return False
-
-        return True
+        return validate_remotely(
+            self.context,
+            uris,
+            lambda: self._run,
+            fix_errors=fix_errors,
+            try_reading=try_reading,
+            raise_on_error=raise_on_error,
+            ignore_errors=ignore_errors,
+            write_notes=write_notes,
+        )

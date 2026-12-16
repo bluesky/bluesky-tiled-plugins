@@ -1,7 +1,6 @@
 import codecs
 import copy
 import functools
-import httpx2
 import io
 import json
 import keyword
@@ -12,7 +11,7 @@ from tiled.client.container import Container
 from tiled.client.utils import handle_error, retry_context
 from tiled.type_aliases import JSON_ITEM
 
-from ._common import IPYTHON_METHODS, request_validation, write_validation_notes
+from ._common import IPYTHON_METHODS, validate_remotely
 from .bluesky_event_stream import BlueskyEventStreamV2SQL
 from .document import (
     DatumPage,
@@ -25,7 +24,7 @@ from .document import (
     StreamDatum,
     StreamResource,
 )
-from ..writing.validator import validate, ValidationException
+from ..writing.validator import validate
 
 _document_types = {
     "start": Start,
@@ -506,49 +505,31 @@ class BlueskyRunV3(_BlueskyRunSQL):
             True if the data structure is valid and reading succeeded, False otherwise.
         """
 
-        is_valid = False
+        def validate_by_client():
+            # Backcompatibility: a server without the validation endpoint; validate
+            # by the client itself (multiple round-trips, but better than nothing)
+            warnings.warn(
+                "Tiled server does not support remote validation. "
+                "Attempting to validate the data structure by the client.",
+                stacklevel=3,
+            )
+            return validate(
+                self,
+                fix_errors=fix_errors,
+                try_reading=try_reading,
+                raise_on_error=raise_on_error,
+                ignore_errors=ignore_errors,
+                write_notes=write_notes,
+            )
 
-        response = request_validation(self, fix_errors, try_reading, ignore_errors)
-
-        try:
-            content = handle_error(response).json()
-            is_valid, notes = content.get("valid"), content.get("notes", [])
-
-            if is_valid:
-                for note in notes:
-                    warnings.warn(note, stacklevel=2)
-
-                if notes and write_notes:
-                    write_validation_notes(self, notes)
-            elif raise_on_error:
-                msg = "Remote validation failed: " + "; ".join(notes)
-                raise ValidationException(msg, self.item["id"])
-
-        except httpx2.HTTPStatusError as e:
-            # Backcompatibility: if the server does not support validation endpoint,
-            # it will return 404 Not Found error; in this case, attempt to validate
-            # the data structure locally by the client itself (requires multiple
-            # round-trips to the server, but better than nothing).
-
-            if response.status_code == httpx2.codes.NOT_FOUND:
-                warnings.warn(
-                    "Tiled server does not support remote validation. "
-                    "Attempting to validate the data structure by the client.",
-                    stacklevel=2,
-                )
-                return validate(
-                    self,
-                    fix_errors=fix_errors,
-                    try_reading=try_reading,
-                    raise_on_error=raise_on_error,
-                    ignore_errors=ignore_errors,
-                    write_notes=write_notes,
-                )
-            elif raise_on_error:
-                msg = (
-                    "Remote validation request failed with status code "
-                    f"{response.status_code}: {response.text}"
-                )
-                raise ValidationException(msg, self.item["id"]) from e
-
-        return is_valid
+        return validate_remotely(
+            self.context,
+            [self.uri],
+            lambda: self,
+            fix_errors=fix_errors,
+            try_reading=try_reading,
+            raise_on_error=raise_on_error,
+            ignore_errors=ignore_errors,
+            write_notes=write_notes,
+            unsupported=validate_by_client,
+        )
