@@ -10,10 +10,9 @@ from datetime import datetime
 
 from tiled.client.container import Container
 from tiled.client.utils import handle_error, retry_context
-from tiled.utils import safe_json_dump
 from tiled.type_aliases import JSON_ITEM
 
-from ._common import IPYTHON_METHODS
+from ._common import IPYTHON_METHODS, request_validation
 from .bluesky_event_stream import BlueskyEventStreamV2SQL
 from .document import (
     DatumPage,
@@ -509,13 +508,7 @@ class BlueskyRunV3(_BlueskyRunSQL):
 
         is_valid = False
 
-        for attempt in retry_context():
-            with attempt:
-                response = self.context.http_client.post(
-                    self.uri.replace("/api/v1/metadata/", "/custom/validate/", 1),
-                    params={"fix": fix_errors, "read": try_reading},
-                    content=safe_json_dump({"ignore_errors": ignore_errors}),
-                )
+        response = request_validation(self, fix_errors, try_reading, ignore_errors)
 
         try:
             content = handle_error(response).json()
