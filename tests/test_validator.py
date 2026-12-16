@@ -386,8 +386,10 @@ def test_validate_remote_stream_and_data_key(
     )
     assert post(uid, read=True) == (200, {"valid": True, "notes": []})
 
-    # A container that is neither a run nor a stream can not be validated
+    # Neither a container that is not a run or a stream, nor an array outside of
+    # a stream can be validated
     assert post(client.create_container().item["id"])[0] == 400
+    assert post(client.write_array([1, 2, 3]).item["id"], fix=True)[0] == 400
 
 
 @pytest.mark.filterwarnings("ignore:Structure validation:UserWarning")

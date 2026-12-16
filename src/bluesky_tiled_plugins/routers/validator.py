@@ -25,6 +25,8 @@ from tiled.server.authentication import (
     get_current_scopes,
     get_session_state,
 )
+from sqlalchemy import select
+from tiled.catalog import orm
 from tiled.catalog.adapter import CatalogArrayAdapter, CatalogTableAdapter
 from tiled.ndslice import NDSlice
 from tiled.server.settings import Settings, get_settings
@@ -69,8 +71,16 @@ async def _data_nodes(entry) -> list[tuple[str, str, object]]:
         ]
 
     if entry.structure_family != StructureFamily.container:
-        *_, stream_name, dkey_name = ["", *(await entry.path_segments())]
-        return [(stream_name, dkey_name, entry)]
+        # Only a data key of a stream: the data source of any other node is not ours to fix
+        statement = select(orm.Node.key, orm.Node.specs).where(
+            orm.Node.id == entry.node.parent
+        )
+        async with entry.context.session() as db:
+            parent = (await db.execute(statement)).one_or_none()
+        if parent and Spec("BlueskyEventStream", version="3.0") in (
+            Spec(**spec) for spec in parent.specs
+        ):
+            return [(parent.key, entry.key, entry)]
 
     raise HTTPException(
         status_code=HTTP_400_BAD_REQUEST,
