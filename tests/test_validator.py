@@ -1,3 +1,6 @@
+import asyncio
+
+import httpx2
 import numpy as np
 import pytest
 from examples.render import render_templated_documents
@@ -13,6 +16,7 @@ from bluesky_tiled_plugins.writing.validator import (
     ReadingValidationException,
     StructureValidationException,
 )
+from bluesky_tiled_plugins.routers import validator as validator_router_module
 
 
 def test_validate_structure_shape(client, external_assets_folder):
@@ -313,3 +317,164 @@ def test_validate_notes_dedupe_on_repeat_with_ignored_errors(
         )
     notes_after_repeats = list(client[uid].metadata.get("notes", []))
     assert notes_after_repeats == notes_after_first
+
+
+@pytest.fixture
+def remote_validation(client):
+    """Skip the test if the server has no remote validation endpoint."""
+    response = client.context.http_client.get("/custom/validate/")
+    if response.status_code == httpx2.codes.NOT_FOUND:
+        pytest.skip("Requires the remote validation router.")
+
+
+@pytest.fixture
+def invalid_run_uid(client, external_assets_folder):
+    """A run with a wrong shape declared for the data key `primary/det-key2`."""
+    tw = TiledWriter(client, validate=False)
+    for item in render_templated_documents(
+        "external_assets.json", external_assets_folder
+    ):
+        name, doc = item["name"], item["doc"]
+        if name == "start":
+            uid = doc["uid"]
+        if name == "descriptor" and "det-key2" in doc["data_keys"]:
+            doc["data_keys"]["det-key2"]["shape"] = [1, 2, 3]  # should be [1, 13, 17]
+        tw(name, doc)
+    return uid
+
+
+def test_validate_remote_stream_and_data_key(
+    client, invalid_run_uid, remote_validation, monkeypatch
+):
+    """The server validates a run, a stream or a data key, off its event loop."""
+    uid = invalid_run_uid
+
+    # Files must be opened in a worker thread, to keep the server responsive
+    validate_data_source = validator_router_module.validate_data_source
+
+    def off_event_loop(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return validate_data_source(*args, **kwargs)
+        raise AssertionError("validate_data_source is called in the event loop")
+
+    monkeypatch.setattr(validator_router_module, "validate_data_source", off_event_loop)
+
+    def post(path, **params):
+        response = client.context.http_client.post(
+            f"/custom/validate/{path}", params=params, json={"ignore_errors": None}
+        )
+        return response.status_code, response.json()
+
+    # A data key and a stream without errors
+    for path in (f"{uid}/primary/det-key1", f"{uid}/secondary"):
+        assert post(path, read=True) == (200, {"valid": True, "notes": []})
+
+    # The data key with an error, by itself and as a part of its stream and run
+    for path in (f"{uid}/primary/det-key2", f"{uid}/primary", uid):
+        status_code, content = post(path)
+        assert (status_code, content["valid"]) == (200, False)
+        assert "'primary/det-key2' failed: Shape mismatch" in content["notes"][0]
+
+    # Fix the error and read the data back in the same request
+    status_code, content = post(f"{uid}/primary/det-key2", fix=True, read=True)
+    assert (status_code, content["valid"]) == (200, True)
+    assert content["notes"][0] == (
+        "Structure validation of 'primary/det-key2': "
+        "Fixed shape mismatch: (3, 1, 2, 3) -> (3, 13, 17)"
+    )
+    assert post(uid, read=True) == (200, {"valid": True, "notes": []})
+
+    # Neither a container that is not a run or a stream, nor an array outside of
+    # a stream can be validated
+    assert post(client.create_container().item["id"])[0] == 400
+    assert post(client.write_array([1, 2, 3]).item["id"], fix=True)[0] == 400
+
+
+@pytest.mark.filterwarnings("ignore:Structure validation:UserWarning")
+@pytest.mark.parametrize(
+    "stream, kwargs, expected",
+    [
+        (None, {}, [""]),  # The complete run in one request
+        ("primary", {}, ["/primary"]),  # One stream in one request
+        (
+            "primary",  # One request for each of the given data keys of a stream
+            {"keys": ["det-key1", "det-key2"]},
+            ["/primary/det-key1", "/primary/det-key2"],
+        ),
+        ("primary", {"keys": "det-key2"}, ["/primary/det-key2"]),  # A single data key
+    ],
+)
+def test_validate_run_stream_or_data_keys(
+    client, invalid_run_uid, remote_validation, monkeypatch, stream, kwargs, expected
+):
+    """The clients of a run and of a stream request validation by the server."""
+    uid = invalid_run_uid
+    paths, post = [], client.context.http_client.post
+
+    def recording_post(url, *args, **kwargs):
+        if (path := httpx2.URL(url).path).startswith("/custom/validate/"):
+            paths.append(path)
+        return post(url, *args, **kwargs)
+
+    monkeypatch.setattr(client.context.http_client, "post", recording_post)
+    node = client[uid][stream] if stream else client[uid]
+
+    # The error is reported, and no notes are written
+    assert node.validate(fix_errors=False, **kwargs) is False
+    with pytest.raises(ValidationException, match="Shape mismatch"):
+        node.validate(fix_errors=False, raise_on_error=True, **kwargs)
+    assert "notes" not in client[uid].metadata
+
+    # The error is fixed, and the notes are written to the metadata of the run
+    paths.clear()
+    assert node.validate(**kwargs) is True
+    assert paths == [f"/custom/validate/{uid}{path}" for path in expected]
+    assert any("Fixed shape mismatch" in note for note in client[uid].metadata["notes"])
+
+
+@pytest.mark.filterwarnings("ignore:Fixed:UserWarning")
+def test_validate_handles_server_responses(client, invalid_run_uid, monkeypatch):
+    """The clients report what the server responds, without validating themselves."""
+    uid, prefix = invalid_run_uid, f"/custom/validate/{invalid_run_uid}"
+    responses, post = {}, client.context.http_client.post
+
+    def fake_post(url, *args, **kwargs):
+        if not (path := httpx2.URL(url).path).startswith(prefix):
+            return post(url, *args, **kwargs)
+        status_code, content = responses[path.removeprefix(prefix)]
+        request = httpx2.Request("POST", url)
+        return httpx2.Response(status_code, json=content, request=request)
+
+    monkeypatch.setattr(client.context.http_client, "post", fake_post)
+    run, stream = client[uid], client[uid]["primary"]
+
+    # An older server can not validate a stream; the client does not do it instead
+    responses["/primary"] = (400, None)
+    with pytest.warns(UserWarning, match="status code 400"):
+        assert stream.validate() is False
+    with pytest.raises(ValidationException, match="status code 400"):
+        stream.validate(raise_on_error=True)
+    with pytest.raises(ValueError, match="No data keys"):
+        stream.validate(keys=[])
+
+    # The notes on the data keys validated before a failure are not lost,
+    # and are not duplicated by repeated validation
+    responses["/primary/det-key2"] = (200, {"valid": True, "notes": ["Fixed key2"]})
+    responses["/primary/det-key1"] = (500, None)
+    for _ in range(2):
+        with pytest.warns(UserWarning, match="status code 500"):
+            assert stream.validate(keys=["det-key2", "det-key1"]) is False
+        assert client[uid].metadata["notes"] == ["Fixed key2"]
+    with pytest.raises(ValidationException, match="status code 500"):
+        stream.validate(keys=["det-key2", "det-key1"], raise_on_error=True)
+
+    # The same for the complete run
+    responses[""] = (500, None)
+    with pytest.warns(UserWarning, match="status code 500"):
+        assert run.validate() is False
+    responses[""] = (200, {"valid": True, "notes": ["Fixed key2", "Fixed run"]})
+    for _ in range(2):
+        assert run.validate() is True
+        assert client[uid].metadata["notes"] == ["Fixed key2", "Fixed run"]
