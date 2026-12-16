@@ -117,6 +117,22 @@ async def _read(node):
         await node.read()
 
 
+async def _validate_in_thread(node, data_source, fix, limiter, outcomes, job):
+    """Validate the data source of the node in a worker thread, when the limiter
+    allows; store the result, or the exception raised, as `outcomes[job]`."""
+    async with limiter:
+        try:
+            outcomes[job] = await ensure_awaitable(
+                validate_data_source,
+                data_source,
+                fix_errors=fix,
+                metadata=node.metadata(),
+                adapters_by_mimetype=node.context.adapters_by_mimetype,
+            )
+        except Exception as e:
+            outcomes[job] = e
+
+
 async def validate_entry(
     entry, fix: bool, read: bool, ignore_errors: Optional[list[str]] = None
 ) -> tuple[bool, list[str]]:
@@ -145,23 +161,17 @@ async def validate_entry(
     ]
     outcomes = [None] * len(jobs)
     limiter = anyio.Semaphore(MAX_CONCURRENT_VALIDATIONS)
-
-    async def validate(job, node, data_source):
-        async with limiter:
-            try:
-                outcomes[job] = await ensure_awaitable(
-                    validate_data_source,
-                    data_source,
-                    fix_errors=fix,
-                    metadata=node.metadata(),
-                    adapters_by_mimetype=node.context.adapters_by_mimetype,
-                )
-            except Exception as e:
-                outcomes[job] = e
-
     async with anyio.create_task_group() as tg:
         for job, (index, data_source) in enumerate(jobs):
-            tg.start_soon(validate, job, nodes[index][2], data_source)
+            tg.start_soon(
+                _validate_in_thread,
+                nodes[index][2],
+                data_source,
+                fix,
+                limiter,
+                outcomes,
+                job,
+            )
 
     notes, fixed = [], set()
     for (index, data_source), outcome in zip(jobs, outcomes):
