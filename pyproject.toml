@@ -39,6 +39,7 @@ dependencies = [
   "mongoquery",
   "ndindex",  # imported by tiled.ndslice
   "numpy",
+  "opentelemetry-api",  # tracing; a no-op unless the application configures the SDK
   "pandas",
   "pyarrow",
   "pytz",
