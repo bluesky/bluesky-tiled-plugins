@@ -1,42 +1,34 @@
-import functools
 import re
-
-import anyio
-from fastapi import APIRouter
-from tiled.server.dependencies import get_entry, get_root_tree
-from tiled.server.authentication import check_scopes
-from fastapi import HTTPException
-import pydantic
-from ..writing.validator import (
-    validate_data_source,
-    StructureValidationException,
-    AssetValidationException,
-)
-
 from typing import Optional
-from fastapi import Request, Depends, Query, Security
 
-from tiled.structures.core import Spec, StructureFamily
-from tiled.structures.data_source import Management
-from tiled.type_aliases import AccessTags, Scopes
+import pydantic
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+from starlette.status import HTTP_400_BAD_REQUEST, HTTP_500_INTERNAL_SERVER_ERROR
+from tiled.catalog import orm
+from tiled.catalog.adapter import CatalogArrayAdapter, CatalogTableAdapter
+from tiled.ndslice import NDSlice
 from tiled.server.authentication import (
+    check_scopes,
     get_current_access_tags,
     get_current_principal,
     get_current_scopes,
     get_session_state,
 )
-from sqlalchemy import select
-from tiled.catalog import orm
-from tiled.catalog.adapter import CatalogArrayAdapter, CatalogTableAdapter
-from tiled.ndslice import NDSlice
-from tiled.server.settings import Settings, get_settings
+from tiled.server.dependencies import get_entry, get_root_tree
 from tiled.server.schemas import Principal
+from tiled.server.settings import Settings, get_settings
+from tiled.structures.core import Spec, StructureFamily
+from tiled.structures.data_source import Management
+from tiled.type_aliases import AccessTags, Scopes
+from tiled.utils import ensure_awaitable
 
-from starlette.status import (
-    HTTP_400_BAD_REQUEST,
-    HTTP_500_INTERNAL_SERVER_ERROR,
+from ..writing.validator import (
+    AssetValidationException,
+    StructureValidationException,
+    validate_data_source,
 )
-
 
 router = APIRouter()
 
@@ -91,183 +83,112 @@ async def _data_nodes(entry) -> list[tuple[str, str, object]]:
     )
 
 
-async def validate_entry_structure(
-    entry, fix: bool, ignore_errors: Optional[list[str]] = None
+async def _refreshed(node):
+    """A new adapter of the same node, with its data sources as currently stored."""
+    statement = (
+        select(orm.Node)
+        .where(orm.Node.id == node.node.id)
+        .options(
+            selectinload(orm.Node.data_sources).selectinload(orm.DataSource.structure)
+        )
+    )
+    async with node.context.session() as db:
+        return type(node)(node.context, (await db.execute(statement)).scalar())
+
+
+def _ignored(error, ignore_errors) -> bool:
+    return any(re.search(ptrn, str(error)) for ptrn in ignore_errors)
+
+
+async def _read(node):
+    """Read a sample of the data of the node: the corner elements of an array, or the
+    entire table."""
+    if isinstance(node, CatalogArrayAdapter):
+        ndim = len(node.structure().shape)
+        await node.read(slice=NDSlice((0,) * ndim))
+        await node.read(slice=NDSlice((-1,) * ndim))
+    elif isinstance(node, CatalogTableAdapter):
+        await node.read()
+
+
+async def validate_entry(
+    entry, fix: bool, read: bool, ignore_errors: Optional[list[str]] = None
 ) -> tuple[bool, list[str]]:
-    """Validate the structure of data sources in the given entry.
+    """Validate the data of a BlueskyRun, a BlueskyEventStream or a single data key.
 
-    Parameters:
-    ----------
-    entry: Entry
-        The entry whose data sources should be validated: a BlueskyRun,
-        a BlueskyEventStream or a single data key of a stream.
-    fix: bool
-        If True, attempt to correct any structural issues in the data sources.
-    ignore_errors: list[str], optional
-        A list of (parts of) error messages to ignore during validation. If an error message
-        matches any in this list, it will be included in the notes, but the validation for
-        the remaining data sources will continue.
+    The structure of every external data source is checked against the data, and
+    corrected if it does not match and `fix` is set; then, if `read` is set, a sample
+    of the data of every data key is read. An error whose message matches one of the
+    `ignore_errors` patterns is noted but does not fail the validation.
 
-    Returns:
-    -------
-    valid: bool
-        True if all data sources are valid (or were successfully fixed), False otherwise.
-    notes: list[str]
-        A list of notes detailing any issues found and/or corrections made during validation.
-        If `valid` is False, this list will contain descriptions of the validation failures.
+    Returns (valid, notes). If not `valid`, the notes describe the first failure.
     """
-    notes = []
     ignore_errors = ignore_errors or []
-    for stream_name, dkey_name, dkey_node in await _data_nodes(entry):
-        for data_source in await dkey_node.data_sources(include_assets=True):
-            if data_source.management == Management.external:
-                try:
-                    # This opens every file of the data source, which can take minutes for
-                    # large runs; run it in a worker thread to keep the event loop free to
-                    # serve other requests (including the health checks of the server).
-                    valid_data_source, _notes = await anyio.to_thread.run_sync(
-                        functools.partial(
-                            validate_data_source,
-                            data_source,
-                            fix_errors=fix,
-                            metadata=dkey_node.metadata(),
-                            adapters_by_mimetype=dkey_node.context.adapters_by_mimetype,
-                        )
-                    )
-                    notes.extend(
-                        [
-                            f"Structure validation of '{stream_name}/{dkey_name}': {note}"
-                            for note in _notes
-                        ]
-                    )
+    nodes = await _data_nodes(entry)
 
-                except AssetValidationException as e:
-                    msg = f"Asset validation of '{stream_name}/{dkey_name}' failed: {e}"
-                    if any(re.search(ptrn, str(e)) for ptrn in ignore_errors):
-                        notes.append(
-                            f"Ignored error during validation of '{stream_name}/{dkey_name}': {e}"
-                        )
-                        continue
-                    return False, [msg]
+    jobs = [
+        (index, data_source)
+        for index, (_, _, node) in enumerate(nodes)
+        for data_source in await node.data_sources(include_assets=True)
+        if data_source.management == Management.external
+    ]
+    outcomes = []
+    for index, data_source in jobs:
+        node = nodes[index][2]
+        try:
+            # Validating a data source opens every one of its files, which can take a
+            # long time; it is done in a worker thread to keep the event loop free to
+            # serve other requests (including the health checks of the server).
+            outcomes.append(
+                await ensure_awaitable(
+                    validate_data_source,
+                    data_source,
+                    fix_errors=fix,
+                    metadata=node.metadata(),
+                    adapters_by_mimetype=node.context.adapters_by_mimetype,
+                )
+            )
+        except Exception as e:
+            outcomes.append(e)
 
-                except StructureValidationException as e:
-                    msg = f"Structure validation of '{stream_name}/{dkey_name}' failed: {e}"
-                    return False, [msg]
+    notes, fixed = [], set()
+    for (index, data_source), outcome in zip(jobs, outcomes):
+        stream_name, dkey_name, node = nodes[index]
+        title = f"'{stream_name}/{dkey_name}'"
+        if isinstance(outcome, Exception):
+            if _ignored(outcome, ignore_errors):
+                notes.append(f"Ignored error during validation of {title}: {outcome}")
+                continue
+            if isinstance(outcome, AssetValidationException):
+                return False, [f"Asset validation of {title} failed: {outcome}"]
+            if isinstance(outcome, StructureValidationException):
+                return False, [f"Structure validation of {title} failed: {outcome}"]
+            raise HTTPException(
+                status_code=HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Unexpected error during validation of {title}: {outcome}",
+            )
 
-                except Exception as e:
-                    if any(re.search(ptrn, str(e)) for ptrn in ignore_errors):
-                        notes.append(
-                            f"Ignored error during validation of '{stream_name}/{dkey_name}': {e}"
-                        )
-                        continue
+        valid_data_source, _notes = outcome
+        notes.extend(f"Structure validation of {title}: {note}" for note in _notes)
+        # If the data source was modified during validation, update it on the server
+        if _notes or (data_source != valid_data_source):
+            await node.put_data_source(valid_data_source, patch=None)
+            fixed.add(index)
 
-                    msg = f"Unexpected error during validation of '{stream_name}/{dkey_name}': {e}"
+    if read:
+        for index, (stream_name, dkey_name, node) in enumerate(nodes):
+            try:
+                # A node whose data source was fixed is reloaded to read with the new structure
+                await _read(await _refreshed(node) if index in fixed else node)
+            except Exception as e:
+                msg = f"Error while reading '{stream_name}/{dkey_name}': {e}"
+                if not _ignored(e, ignore_errors):
                     raise HTTPException(
                         status_code=HTTP_500_INTERNAL_SERVER_ERROR, detail=msg
                     )
-
-                # If the data source was modified during validation, update it on the server
-                if _notes or (data_source != valid_data_source):
-                    await dkey_node.put_data_source(valid_data_source, patch=None)
+                notes.append(msg)
 
     return True, notes
-
-
-async def validate_entry_reading(entry, ignore_errors=None):
-    """Validate that data can be read from all arrays and tables in the given entry.
-
-    Parameters
-    ----------
-    entry: Entry
-        The entry whose data should be validated for reading: a BlueskyRun,
-        a BlueskyEventStream or a single data key of a stream.
-    ignore_errors: list[str], optional
-        A list of (parts of) error messages to ignore during validation. If an error message
-        matches any in this list, it will be included in the notes, but the validation for
-        the remaining data will continue.
-    """
-
-    notes = []
-    ignore_errors = ignore_errors or []
-    for stream_name, dkey_name, dkey_node in await _data_nodes(entry):
-        if isinstance(dkey_node, CatalogArrayAdapter):
-            # Try to read the first and last elements of the array
-            try:
-                shape = dkey_node.structure().shape
-                idx_left_top = NDSlice((0,) * len(shape))
-                await dkey_node.read(slice=idx_left_top)
-                idx_right_bottom = NDSlice((-1,) * len(shape))
-                await dkey_node.read(slice=idx_right_bottom)
-            except Exception as e:
-                msg = f"Error while reading '{stream_name}/{dkey_name}': {e}"
-                if any(re.search(msg, str(e)) for msg in ignore_errors):
-                    notes.append(msg)
-                    continue
-
-                raise HTTPException(
-                    status_code=HTTP_500_INTERNAL_SERVER_ERROR, detail=msg
-                )
-
-        elif isinstance(dkey_node, CatalogTableAdapter):
-            # Try to read the entire table
-            try:
-                await dkey_node.read()
-            except Exception as e:
-                msg = f"Error while reading '{stream_name}/{dkey_name}': {e}"
-                if any(re.search(msg, str(e)) for msg in ignore_errors):
-                    notes.append(msg)
-                    continue
-
-                raise HTTPException(
-                    status_code=HTTP_500_INTERNAL_SERVER_ERROR, detail=msg
-                )
-
-    return True, notes
-
-
-@router.get("/validate/{path:path}")
-async def get_validate_operation(
-    path: str,
-    request: Request,
-    fix: Optional[bool] = Query(
-        False, description="Attempt to correct structure to match data."
-    ),
-    read: Optional[bool] = Query(
-        False,
-        description="Attempt to read data from each data source to validate access and integrity.",
-    ),
-    settings: Settings = Depends(get_settings),
-    principal: Optional[Principal] = Depends(get_current_principal),
-    root_tree=Depends(get_root_tree),
-    session_state: dict = Depends(get_session_state),
-    authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
-    authn_scopes: Scopes = Depends(get_current_scopes),
-    _=Security(check_scopes, scopes=["read:data", "read:metadata", "write:metadata"]),
-):
-    fetch_entry = functools.partial(
-        get_entry,
-        path,
-        ["read:data", "read:metadata", "write:metadata"],
-        principal,
-        authn_access_tags,
-        authn_scopes,
-        root_tree,
-        session_state,
-        request.state.metrics,
-        None,
-        getattr(request.app.state, "access_policy", None),
-    )
-
-    # First validate the structure of the data sources
-    valid, notes = await validate_entry_structure(await fetch_entry(), fix=fix)
-
-    # If structure is valid and reading validation is requested, validate reading;
-    # fetch the entry again, since its data sources may have been fixed above.
-    if valid and read:
-        valid, _notes = await validate_entry_reading(await fetch_entry())
-        notes.extend(_notes)
-
-    return ValidationResponse(valid=valid, notes=notes)
 
 
 @router.post("/validate/{path:path}")
@@ -290,9 +211,7 @@ async def post_validate_operation(
     authn_scopes: Scopes = Depends(get_current_scopes),
     _=Security(check_scopes, scopes=["read:data", "read:metadata", "write:metadata"]),
 ):
-    # POST version of the same endpoint, to allow for longer parameters (e.g. ignore_errors)
-    fetch_entry = functools.partial(
-        get_entry,
+    entry = await get_entry(
         path,
         ["read:data", "read:metadata", "write:metadata"],
         principal,
@@ -304,18 +223,42 @@ async def post_validate_operation(
         None,
         getattr(request.app.state, "access_policy", None),
     )
-
-    # First validate the structure of the data sources, with any specified ignored errors
-    valid, notes = await validate_entry_structure(
-        await fetch_entry(), fix=fix, ignore_errors=body.ignore_errors
+    valid, notes = await validate_entry(
+        entry, fix=fix, read=read, ignore_errors=body.ignore_errors
     )
-
-    # If structure is valid and reading validation is requested, validate reading;
-    # fetch the entry again, since its data sources may have been fixed above.
-    if valid and read:
-        valid, _notes = await validate_entry_reading(
-            await fetch_entry(), ignore_errors=body.ignore_errors
-        )
-        notes.extend(_notes)
-
     return ValidationResponse(valid=valid, notes=notes)
+
+
+@router.get("/validate/{path:path}")
+async def get_validate_operation(
+    path: str,
+    request: Request,
+    fix: Optional[bool] = Query(
+        False, description="Attempt to correct structure to match data."
+    ),
+    read: Optional[bool] = Query(
+        False,
+        description="Attempt to read data from each data source to validate access and integrity.",
+    ),
+    settings: Settings = Depends(get_settings),
+    principal: Optional[Principal] = Depends(get_current_principal),
+    root_tree=Depends(get_root_tree),
+    session_state: dict = Depends(get_session_state),
+    authn_access_tags: Optional[AccessTags] = Depends(get_current_access_tags),
+    authn_scopes: Scopes = Depends(get_current_scopes),
+    _=Security(check_scopes, scopes=["read:data", "read:metadata", "write:metadata"]),
+):
+    # The POST version of the same endpoint also accepts a list of errors to ignore
+    return await post_validate_operation(
+        path,
+        PostValidationRequest(),
+        request,
+        fix,
+        read,
+        settings,
+        principal,
+        root_tree,
+        session_state,
+        authn_access_tags,
+        authn_scopes,
+    )
