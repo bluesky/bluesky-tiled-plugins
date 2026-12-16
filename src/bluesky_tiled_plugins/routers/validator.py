@@ -20,11 +20,13 @@ from tiled.server.authentication import (
 from tiled.server.dependencies import get_entry, get_root_tree
 from tiled.server.schemas import Principal
 from tiled.server.settings import Settings, get_settings
+from tiled.server.utils import record_timing
 from tiled.structures.core import Spec, StructureFamily
 from tiled.structures.data_source import Management
 from tiled.type_aliases import AccessTags, Scopes
 from tiled.utils import ensure_awaitable
 
+from ..tracing import span_in_trace
 from ..writing.validator import (
     AssetValidationException,
     StructureValidationException,
@@ -117,20 +119,29 @@ async def _read(node):
         await node.read()
 
 
-async def _validate_in_thread(node, data_source, fix, limiter, outcomes, job):
-    """Validate the data source of the node in a worker thread, when the limiter
-    allows; store the result, or the exception raised, as `outcomes[job]`."""
+async def _validate_in_thread(data_node, data_source, fix, limiter, outcomes, job):
+    """Validate the data source of the (stream name, data key, node) data node in a
+    worker thread, when the limiter allows; store the result, or the exception raised,
+    as `outcomes[job]`."""
+    stream_name, dkey_name, node = data_node
     async with limiter:
-        try:
-            outcomes[job] = await ensure_awaitable(
-                validate_data_source,
-                data_source,
-                fix_errors=fix,
-                metadata=node.metadata(),
-                adapters_by_mimetype=node.context.adapters_by_mimetype,
-            )
-        except Exception as e:
-            outcomes[job] = e
+        with span_in_trace(
+            "btp.validate.data_source",
+            stream=stream_name,
+            data_key=dkey_name,
+            mimetype=data_source.mimetype,
+            assets=len(data_source.assets),
+        ):
+            try:
+                outcomes[job] = await ensure_awaitable(
+                    validate_data_source,
+                    data_source,
+                    fix_errors=fix,
+                    metadata=node.metadata(),
+                    adapters_by_mimetype=node.context.adapters_by_mimetype,
+                )
+            except Exception as e:
+                outcomes[job] = e
 
 
 async def validate_entry(
@@ -161,17 +172,18 @@ async def validate_entry(
     ]
     outcomes = [None] * len(jobs)
     limiter = anyio.Semaphore(MAX_CONCURRENT_VALIDATIONS)
-    async with anyio.create_task_group() as tg:
-        for job, (index, data_source) in enumerate(jobs):
-            tg.start_soon(
-                _validate_in_thread,
-                nodes[index][2],
-                data_source,
-                fix,
-                limiter,
-                outcomes,
-                job,
-            )
+    with span_in_trace("btp.validate.structure", data_sources=len(jobs), fix=fix):
+        async with anyio.create_task_group() as tg:
+            for job, (index, data_source) in enumerate(jobs):
+                tg.start_soon(
+                    _validate_in_thread,
+                    nodes[index],
+                    data_source,
+                    fix,
+                    limiter,
+                    outcomes,
+                    job,
+                )
 
     notes, fixed = [], set()
     for (index, data_source), outcome in zip(jobs, outcomes):
@@ -201,7 +213,10 @@ async def validate_entry(
         for index, (stream_name, dkey_name, node) in enumerate(nodes):
             try:
                 # A node whose data source was fixed is reloaded to read with the new structure
-                await _read(await _refreshed(node) if index in fixed else node)
+                with span_in_trace(
+                    "btp.validate.read", stream=stream_name, data_key=dkey_name
+                ):
+                    await _read(await _refreshed(node) if index in fixed else node)
             except Exception as e:
                 msg = f"Error while reading '{stream_name}/{dkey_name}': {e}"
                 if not _ignored(e, ignore_errors):
@@ -245,9 +260,12 @@ async def post_validate_operation(
         None,
         getattr(request.app.state, "access_policy", None),
     )
-    valid, notes = await validate_entry(
-        entry, fix=fix, read=read, ignore_errors=body.ignore_errors
-    )
+    # Timed as a phase of the request by Tiled: a span in its trace and an entry in
+    # the Server-Timing header of the response
+    with record_timing(request.state.metrics, "validate"):
+        valid, notes = await validate_entry(
+            entry, fix=fix, read=read, ignore_errors=body.ignore_errors
+        )
     return ValidationResponse(valid=valid, notes=notes)
 
 

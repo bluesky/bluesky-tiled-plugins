@@ -6,6 +6,8 @@ from collections import defaultdict
 from event_model import DocumentNames, schema_validators
 from tiled.utils import safe_json_dump
 
+from .tracing import span_in_trace
+
 _DESCRIPTOR_VALIDATOR = schema_validators[DocumentNames.descriptor]
 
 # Metadata keys that live on the Tiled stream node but are not part of
@@ -150,6 +152,23 @@ async def json_seq_exporter(mimetype, adapter, metadata, filter_for_access):
     else:
         raise ValueError("This exporter only works with BlueskyRun v3.x")
 
+    with span_in_trace(
+        "btp.export.json_seq", run_uid=metadata.get("start", {}).get("uid")
+    ) as span:
+        result = await _build_documents(adapter, metadata, filter_for_access)
+        if span is not None:
+            span.set_attribute("documents", len(result))
+
+    # RFC 7464: each record is preceded by the ASCII record-separator
+    # character (\x1E) and terminated by a newline.
+    # `safe_json_dump` accepts types that the builtin `json` module rejects
+    # (numpy arrays and scalars, datetime objects, ...). It returns UTF-8 bytes.
+    for doc in result:
+        yield "\x1e" + safe_json_dump(doc).decode("utf-8") + "\n"
+
+
+async def _build_documents(adapter, metadata, filter_for_access) -> list[dict]:
+    """The documents of the run, as {"name": ..., "doc": ...}, in order."""
     adapter = await filter_for_access(adapter)
     start_doc = {"name": "start", "doc": metadata.get("start", {})}
     result = []
@@ -354,11 +373,4 @@ async def json_seq_exporter(mimetype, adapter, metadata, filter_for_access):
     #         ]
 
     result.append({"name": "stop", "doc": metadata.get("stop", {})})
-
-    # RFC 7464: each record is preceded by the ASCII record-separator
-    # character (\x1E) and terminated by a newline.
-    # `safe_json_dump` accepts types that the builtin `json` module rejects
-    # (numpy arrays and scalars, datetime objects, ...). It returns UTF-8 bytes.
-    yield "\x1e" + safe_json_dump(start_doc).decode("utf-8") + "\n"
-    for doc in result:
-        yield "\x1e" + safe_json_dump(doc).decode("utf-8") + "\n"
+    return [start_doc, *result]

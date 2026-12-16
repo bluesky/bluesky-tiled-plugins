@@ -7,15 +7,22 @@ the trace of a request. The global tracer provider can only be set once per proc
 so one provider is installed for the module and the exporter is cleared between tests.
 """
 
+import copy
+
 import pytest
+import tiled.client
 from tiled.client.container import Container
 from examples.render import render_templated_documents
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from tiled.media_type_registration import default_serialization_registry
+from tiled.server.app import build_app
 
 from bluesky_tiled_plugins import TiledWriter
+from bluesky_tiled_plugins.exporters import json_seq_exporter
+from bluesky_tiled_plugins.routers.validator import router as validator_router
 from bluesky_tiled_plugins.tracing import span_in_trace, tracer
 
 pytest.importorskip("opentelemetry.sdk")
@@ -54,6 +61,24 @@ def _clear_spans(span_exporter):
     span_exporter.clear()
     yield
     span_exporter.clear()
+
+
+@pytest.fixture(scope="module")
+def traced_client(catalog, span_exporter):
+    """A client of a Tiled server with tracing enabled and the validation router."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", ENDPOINT)
+        serialization_registry = copy.deepcopy(default_serialization_registry)
+        serialization_registry.register(
+            "BlueskyRun", "application/json-seq", json_seq_exporter
+        )
+        app = build_app(
+            catalog,
+            serialization_registry=serialization_registry,
+            include_routers=[validator_router],
+        )
+    with tiled.client.Context.from_app(app) as context:
+        yield tiled.client.from_context(context)
 
 
 def write_run(client, external_assets_folder):
@@ -134,6 +159,71 @@ def test_failed_run_is_recorded(
     assert root.status.status_code == trace.StatusCode.ERROR
     assert "The server is gone" in root.status.description
     assert [e.name for e in root.events] == ["exception"]
+
+
+def test_validation_is_traced_in_the_request(
+    traced_client, external_assets_folder, span_exporter
+):
+    """The validation endpoint adds its phases to the trace of the request, and the
+    client its own span; Tiled reports the validation in the Server-Timing header."""
+    uid = write_run(traced_client, external_assets_folder)
+    stream = traced_client[uid]["primary"]
+    span_exporter.clear()
+
+    assert stream.validate(keys=["det-key2"]) is True
+    spans = span_exporter.get_finished_spans()
+    by_name = spans_by_name(spans)
+    by_id = {s.context.span_id: s for s in spans}
+
+    def ancestors(span):
+        while span.parent and (span := by_id.get(span.parent.span_id)):
+            yield span.name
+
+    (client_span,) = by_name["btp.validate"]
+    assert client_span.attributes["btp.validate.path"] == f"{uid}/primary/det-key2"
+    (request,) = by_name["POST /custom/validate/{path:path}"]
+    # Tiled instruments httpx2 as well, so the request carries the trace context and
+    # the server continues the trace of the client
+    assert request.context.trace_id == client_span.context.trace_id
+
+    (phase,) = by_name["tiled.validate"]
+    assert list(ancestors(phase))[:2] == ["tiled.app", request.name]
+    (structure,) = by_name["btp.validate.structure"]
+    assert structure.attributes["data_sources"] == 1
+    (data_source,) = by_name["btp.validate.data_source"]
+    assert (data_source.attributes["stream"], data_source.attributes["data_key"]) == (
+        "primary",
+        "det-key2",
+    )
+    assert list(ancestors(data_source))[:2] == [
+        "btp.validate.structure",
+        "tiled.validate",
+    ]
+    (read,) = by_name["btp.validate.read"]
+    assert next(ancestors(read)) == "tiled.validate"
+
+    response = traced_client.context.http_client.post(
+        f"/custom/validate/{uid}", json={"ignore_errors": None}
+    )
+    assert "validate;dur=" in response.headers["Server-Timing"]
+
+
+def test_export_is_traced_in_the_request(
+    traced_client, external_assets_folder, span_exporter
+):
+    """Exporting the documents of a run is a span in the trace of the request."""
+    uid = write_run(traced_client, external_assets_folder)
+    run = traced_client[uid]
+    span_exporter.clear()
+
+    documents = list(run.documents())
+    by_name = spans_by_name(span_exporter.get_finished_spans())
+
+    (export,) = by_name["btp.export.json_seq"]
+    assert export.attributes["run_uid"] == uid
+    assert export.attributes["documents"] == len(documents)
+    (client_span,) = by_name["btp.run.documents"]
+    assert client_span.context.trace_id == export.context.trace_id
 
 
 def test_server_spans_only_in_a_recorded_trace(span_exporter):
