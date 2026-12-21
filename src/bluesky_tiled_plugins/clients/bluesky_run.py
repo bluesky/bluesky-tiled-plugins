@@ -1,7 +1,6 @@
 import codecs
 import copy
 import functools
-import httpx2
 import io
 import json
 import keyword
@@ -10,10 +9,9 @@ from datetime import datetime
 
 from tiled.client.container import Container
 from tiled.client.utils import handle_error, retry_context
-from tiled.utils import safe_json_dump
 from tiled.type_aliases import JSON_ITEM
 
-from ._common import IPYTHON_METHODS
+from ._common import IPYTHON_METHODS, validate_remotely
 from .bluesky_event_stream import BlueskyEventStreamV2SQL
 from .document import (
     DatumPage,
@@ -26,7 +24,7 @@ from .document import (
     StreamDatum,
     StreamResource,
 )
-from ..writing.validator import validate, ValidationException
+from ..writing.validator import validate
 
 _document_types = {
     "start": Start,
@@ -64,6 +62,17 @@ def _iter_json_seq(byte_chunks):
     if record:
         item = json.loads(record)
         yield item["name"], _document_types[item["name"]](item["doc"])
+
+
+def _validate_by_client(run, **kwargs):
+    """Backcompatibility: a server without the validation endpoint; validate by the
+    client itself (multiple round-trips, but better than nothing)."""
+    warnings.warn(
+        "Tiled server does not support remote validation. "
+        "Attempting to validate the data structure by the client.",
+        stacklevel=4,
+    )
+    return validate(run, **kwargs)
 
 
 class BlueskyRun(Container):
@@ -505,60 +514,25 @@ class BlueskyRunV3(_BlueskyRunSQL):
         -------
         bool
             True if the data structure is valid and reading succeeded, False otherwise.
+
+        Raises
+        ------
+        ValidationIncomplete
+            If the server did not respond to the request to validate the data (the
+            connection was lost or timed out), so that the outcome is not known.
         """
 
-        is_valid = False
-
-        for attempt in retry_context():
-            with attempt:
-                response = self.context.http_client.post(
-                    self.uri.replace("/api/v1/metadata/", "/custom/validate/", 1),
-                    params={"fix": fix_errors, "read": try_reading},
-                    content=safe_json_dump({"ignore_errors": ignore_errors}),
-                )
-
-        try:
-            content = handle_error(response).json()
-            is_valid, notes = content.get("valid"), content.get("notes", [])
-
-            if is_valid:
-                for note in notes:
-                    warnings.warn(note, stacklevel=2)
-
-                if notes and write_notes:
-                    existing_notes = self.metadata.get("notes", [])
-                    self.update_metadata(
-                        {"notes": existing_notes + notes}, drop_revision=True
-                    )
-            elif raise_on_error:
-                msg = "Remote validation failed: " + "; ".join(notes)
-                raise ValidationException(msg, self.item["id"])
-
-        except httpx2.HTTPStatusError as e:
-            # Backcompatibility: if the server does not support validation endpoint,
-            # it will return 404 Not Found error; in this case, attempt to validate
-            # the data structure locally by the client itself (requires multiple
-            # round-trips to the server, but better than nothing).
-
-            if response.status_code == httpx2.codes.NOT_FOUND:
-                warnings.warn(
-                    "Tiled server does not support remote validation. "
-                    "Attempting to validate the data structure by the client.",
-                    stacklevel=2,
-                )
-                return validate(
-                    self,
-                    fix_errors=fix_errors,
-                    try_reading=try_reading,
-                    raise_on_error=raise_on_error,
-                    ignore_errors=ignore_errors,
-                    write_notes=write_notes,
-                )
-            elif raise_on_error:
-                msg = (
-                    "Remote validation request failed with status code "
-                    f"{response.status_code}: {response.text}"
-                )
-                raise ValidationException(msg, self.item["id"]) from e
-
-        return is_valid
+        kwargs = dict(
+            fix_errors=fix_errors,
+            try_reading=try_reading,
+            raise_on_error=raise_on_error,
+            ignore_errors=ignore_errors,
+            write_notes=write_notes,
+        )
+        return validate_remotely(
+            self.context,
+            [self.uri],
+            lambda: self,
+            unsupported=functools.partial(_validate_by_client, self, **kwargs),
+            **kwargs,
+        )

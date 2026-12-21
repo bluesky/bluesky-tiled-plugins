@@ -10,7 +10,7 @@ from tiled.client.container import DEFAULT_STRUCTURE_CLIENT_DISPATCH, Container
 from tiled.utils import DictView, OneShotCachedMap, Sentinel, node_repr
 
 from ..exporters import build_descriptor_docs
-from ._common import IPYTHON_METHODS
+from ._common import IPYTHON_METHODS, validate_remotely
 
 DATAVALUES = Sentinel("DATAVALUES")
 TIMESTAMPS = Sentinel("TIMESTAMPS")
@@ -380,15 +380,94 @@ class BlueskyEventStreamV3(BlueskyEventStream, CompositeClient):
         # "time"; a caller-supplied dim0 still takes precedence.
         return super().read(variables=variables, dim0=dim0 or "time")
 
-    @functools.cached_property
-    def descriptors(self):
-        stream_name = self.metadata.get("stream_name") or self.item["id"]
+    @property
+    def _run(self):
+        """The client of the BlueskyRun that this stream belongs to."""
         bs_run_node = self.parent
         if bs_run_node.item["id"] == "streams" and (
             "BlueskyRun" not in {s.name for s in bs_run_node.specs}
         ):
             bs_run_node = bs_run_node.parent
-        run_start_uid = bs_run_node.metadata.get("start", {}).get("uid")
+        return bs_run_node
+
+    @functools.cached_property
+    def descriptors(self):
+        stream_name = self.metadata.get("stream_name") or self.item["id"]
+        run_start_uid = self._run.metadata.get("start", {}).get("uid")
         return build_descriptor_docs(
             dict(self.metadata), stream_name, run_start_uid=run_start_uid
+        )
+
+    def validate(
+        self,
+        keys=None,
+        fix_errors=True,
+        try_reading=True,
+        raise_on_error=False,
+        ignore_errors=None,
+        write_notes=True,
+    ):
+        """Validate the data of this stream for completeness and integrity.
+
+        This is done by the server, and allows to validate a large BlueskyRun
+        piecemeal, instead of in a single long request (see `BlueskyRun.validate`).
+        Unlike for a complete run, there is no fallback to validation by the client
+        if the server does not support it: a warning is issued (or an exception is
+        raised, see `raise_on_error`) if the server fails to validate the data.
+
+        Validation stops at the first data key that fails; the notes on the data keys
+        validated (and fixed) before it are still recorded.
+
+        Parameters
+        ----------
+        keys : str or list of str, optional
+            Names of the data keys of this stream to validate, one request each. Only
+            the keys kept as separate arrays (e.g. those with external data) and the
+            table of "internal" data can be named. By default, the complete stream is
+            validated in one request.
+        fix_errors : bool, optional
+            Whether to attempt to fix structural errors found during validation.
+            Default is True.
+        try_reading : bool, optional
+            Whether to attempt reading the data. Default is True.
+        raise_on_error : bool, optional
+            Whether to raise an exception on the first validation error encountered.
+            Default is False.
+        ignore_errors : list of str, optional
+            List of error messages to ignore during validation. If any errors whose
+            message matches one of the patterns in this list are encountered, they will
+            be logged, but the validation of the remaining data keys will continue.
+        write_notes : bool, optional
+            Whether to write validation notes to the metadata of the BlueskyRun.
+            Default is True.
+
+        Returns
+        -------
+        bool
+            True if the data structure is valid and reading succeeded, False otherwise.
+
+        Raises
+        ------
+        ValidationIncomplete
+            If the server did not respond to the request to validate the data (the
+            connection was lost or timed out), so that the outcome is not known.
+        """
+
+        if isinstance(keys, str):
+            keys = [keys]
+        if keys is not None and not keys:
+            raise ValueError(
+                "No data keys to validate; omit `keys` to validate the complete stream."
+            )
+        uris = [self.uri] if keys is None else [f"{self.uri}/{key}" for key in keys]
+
+        return validate_remotely(
+            self.context,
+            uris,
+            lambda: self._run,
+            fix_errors=fix_errors,
+            try_reading=try_reading,
+            raise_on_error=raise_on_error,
+            ignore_errors=ignore_errors,
+            write_notes=write_notes,
         )

@@ -27,6 +27,10 @@ class ValidationException(Exception):
         self.uid = uid
 
 
+class ValidationIncomplete(ValidationException):
+    """The validation did not finish: whether the data is valid is not known."""
+
+
 class ReadingValidationException(ValidationException):
     pass
 
@@ -208,14 +212,16 @@ def validate_structure(data_client, fix_errors=False) -> list[str]:
             A list of human-readable notes describing any fixes applied during validation.
     """
 
+    data_source = data_client.data_sources()[0]
+    properties = copy.deepcopy(data_source.properties)
     valid_data_source, notes = validate_data_source(
-        data_source=data_client.data_sources()[0],
+        data_source=data_source,
         fix_errors=fix_errors,
         metadata=data_client.metadata,
     )
 
     # Update the data source on the server if any fixes were applied
-    if notes:
+    if notes or valid_data_source.properties != properties:
         # Backompatibility: if the server is older than 0.2.4,
         # it can not accept the "properties" field in the data source.
         # This can be removed in later releases.
@@ -236,6 +242,20 @@ def validate_structure(data_client, fix_errors=False) -> list[str]:
         data_client.refresh()
 
     return notes
+
+
+def _gaps_in_asset_numbers(assets) -> list[int]:
+    """The numbers that are absent from the sequences of assets passed to the adapter
+    as lists, each of which is expected to be numbered consecutively."""
+    numbers = collections.defaultdict(set)
+    for asset in assets:
+        if asset.num is not None:
+            numbers[asset.parameter].add(asset.num)
+    return sorted(
+        num
+        for nums in numbers.values()
+        for num in set(range(min(nums), max(nums) + 1)) - nums
+    )
 
 
 def validate_data_source(
@@ -290,10 +310,14 @@ def validate_data_source(
     if isinstance(structure, BytesStructure):
         return data_source, notes
 
-    # Initialize adapter from uris and determine the structure as read by the adapter
-    uris = [asset.data_uri for asset in data_source.assets]
+    # Initialize adapter from uris and determine the structure as read by the adapter.
+    # As when the server reads the data, the adapter is given the assets that hold the
+    # data, if they are told apart from the other ones (such as a master file).
+    data_assets = [
+        asset for asset in data_source.assets if asset.parameter == "data_uris"
+    ] or data_source.assets
     true_structure = adapter_class.from_uris(
-        *uris, **data_source.parameters
+        *[asset.data_uri for asset in data_assets], **data_source.parameters
     ).structure()
     true_data_type = true_structure.data_type
     true_shape = orig_shape = true_structure.shape
@@ -346,6 +370,7 @@ def validate_data_source(
     # If this resource has the `frame_per_point`/`multiplier` parameter, the true shape of
     # the data is expected to be (num_events, multiplier, *rest) and needs to be adjusted,
     # but only if the original shape in the file is divisible by the multiplier.
+    reshaped = False
     if multiplier := (metadata or {}).get("frame_per_point"):
         if not (orig_shape[0] % multiplier):
             true_shape = (orig_shape[0] // multiplier, multiplier, *orig_shape[1:])
@@ -354,10 +379,25 @@ def validate_data_source(
                 (multiplier,),
                 *orig_chunks[1:],
             )
-            data_source.properties.update({"chunks": orig_chunks})
+            reshaped = True
+
+    # Record the chunks of the data as it is stored, if they can not be told from the
+    # structure, or if the data is in several files: the server then need not open them
+    # all to read a part of the data.
+    if reshaped or len(data_assets) > 1:
+        data_source.properties["chunks"] = [list(dim) for dim in orig_chunks]
 
     # Update structure components
     if structure.shape != true_shape:
+        if gaps := _gaps_in_asset_numbers(data_source.assets):
+            # The files are all there, but the catalog lists fewer of them than were
+            # referenced: a file that is referenced more than once is kept as a single
+            # asset. Changing the shape would then misplace the data that follows it.
+            raise StructureValidationException(
+                f"Shape mismatch: {structure.shape} != {true_shape}, which can not be "
+                "fixed, because the assets are not numbered consecutively (number "
+                f"{gaps[0]} is absent): a file referenced more than once is kept once"
+            )
         if not fix_errors:
             raise StructureValidationException(
                 f"Shape mismatch: {structure.shape} != {true_shape}"
