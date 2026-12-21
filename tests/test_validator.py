@@ -1,16 +1,22 @@
 import asyncio
+from pathlib import Path
 
 import httpx2
 import numpy as np
 import pytest
 from examples.render import render_templated_documents
+from tiled.adapters.hdf5 import HDF5ArrayAdapter
 from tiled.client.array import ArrayClient
 from tiled.client.dataframe import DataFrameClient
+from tiled.structures.array import ArrayStructure, BuiltinDtype
+from tiled.structures.data_source import Asset, DataSource, Management
+from tiled.utils import ensure_uri
 
 from bluesky_tiled_plugins import TiledWriter
 from bluesky_tiled_plugins.writing.validator import (
     ValidationException,
     ValidationIncomplete,
+    validate_data_source,
     validate_reading,
     validate_structure,
     validate,
@@ -493,3 +499,63 @@ def test_validate_handles_server_responses(client, invalid_run_uid, monkeypatch)
             )
         assert info.value.uid == uid
     assert client[uid].metadata["notes"] == ["Fixed key2", "Fixed run", "Fixed again"]
+
+
+class RecordingHDF5ArrayAdapter(HDF5ArrayAdapter):
+    uris = []
+
+    @classmethod
+    def from_uris(cls, *data_uris, **kwargs):
+        cls.uris.append(data_uris)
+        return super().from_uris(*data_uris, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "parameter, nums, expected",
+    [
+        ("data_uris", (0, 1, 2), []),
+        # Assets that are not told apart are all given to the adapter
+        ("master", (0, 1, 2), []),
+        ("data_uris", (0, 1), ["Fixed shape mismatch: (3, 13, 17) -> (2, 13, 17)"]),
+    ],
+)
+def test_validate_data_source_assets(external_assets_folder, parameter, nums, expected):
+    """The adapter is given the assets that hold the data."""
+    folder = Path(external_assets_folder)
+    uris = [
+        ensure_uri(folder / f"multipart_hdf5/dataset_part_{i:06d}.h5") for i in nums
+    ]
+    data_source = DataSource(
+        structure_family="array",
+        mimetype="application/x-hdf5",
+        management=Management.external,
+        structure=ArrayStructure(
+            data_type=BuiltinDtype.from_numpy_dtype(np.dtype("float64")),
+            shape=(3, 13, 17),
+            chunks=((1, 1, 1), (13,), (17,)),
+        ),
+        parameters={"dataset": "entry/data/data"},
+        assets=[
+            Asset(data_uri=uri, is_directory=False, parameter=parameter, num=num)
+            for uri, num in zip(uris, nums)
+        ],
+    )
+    if parameter == "data_uris":
+        # A file without the data, which the adapter could not open
+        other_uri = ensure_uri(folder / "dataset.h5")
+        data_source.assets.insert(
+            0, Asset(data_uri=other_uri, is_directory=False, parameter="master")
+        )
+    RecordingHDF5ArrayAdapter.uris.clear()
+
+    def validate_it():
+        return validate_data_source(
+            data_source,
+            fix_errors=True,
+            adapters_by_mimetype={"application/x-hdf5": RecordingHDF5ArrayAdapter},
+        )
+
+    valid_data_source, notes = validate_it()
+    assert notes[:1] == expected
+    assert RecordingHDF5ArrayAdapter.uris == [tuple(uris)]
+    assert all(asset.size for asset in valid_data_source.assets)

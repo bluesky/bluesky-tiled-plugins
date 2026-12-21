@@ -294,10 +294,14 @@ def validate_data_source(
     if isinstance(structure, BytesStructure):
         return data_source, notes
 
-    # Initialize adapter from uris and determine the structure as read by the adapter
-    uris = [asset.data_uri for asset in data_source.assets]
+    # Initialize adapter from uris and determine the structure as read by the adapter.
+    # As when the server reads the data, the adapter is given the assets that hold the
+    # data, if they are told apart from the other ones (such as a master file).
+    data_assets = [
+        asset for asset in data_source.assets if asset.parameter == "data_uris"
+    ] or data_source.assets
     true_structure = adapter_class.from_uris(
-        *uris, **data_source.parameters
+        *[asset.data_uri for asset in data_assets], **data_source.parameters
     ).structure()
     true_data_type = true_structure.data_type
     true_shape = orig_shape = true_structure.shape
