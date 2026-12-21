@@ -60,13 +60,13 @@ request of `BlueskyRun.validate()` or `BlueskyEventStream.validate()`
 
 ### One trace across the client and the server
 
-The Tiled Python client (0.2.25 or later, which this package requires) sends the
-trace context with its requests, in the standard `traceparent` header, while a
-span is being recorded. A Tiled server with tracing enabled then adds its spans
-to the trace of the application instead of starting a new one for each request:
-the `btp.run.write` trace of a run also shows what the server did with each
-request of the writer, and so does the trace of an application reading a run.
-See the Tiled documentation on tracing.
+The Tiled Python client, from version 0.2.25 on, sends the trace context with
+its requests, in the standard `traceparent` header, while a span is being
+recorded. A Tiled server with tracing enabled then adds its spans to the trace
+of the application instead of starting a new one for each request: the
+`btp.run.write` trace of a run also shows what the server did with each request
+of the writer, and so does the trace of an application reading a run. See the
+Tiled documentation on tracing.
 
 ### One trace with the RunEngine
 
