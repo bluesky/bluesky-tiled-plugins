@@ -517,10 +517,13 @@ class RecordingHDF5ArrayAdapter(HDF5ArrayAdapter):
         # Assets that are not told apart are all given to the adapter
         ("master", (0, 1, 2), []),
         ("data_uris", (0, 1), ["Fixed shape mismatch: (3, 13, 17) -> (2, 13, 17)"]),
+        # A gap in the numbers shows that a file was referenced twice, and is kept once
+        ("data_uris", (0, 2), "not numbered consecutively"),
     ],
 )
 def test_validate_data_source_assets(external_assets_folder, parameter, nums, expected):
-    """The adapter is given the assets that hold the data."""
+    """The adapter is given the assets that hold the data; a shape is not fixed to
+    match them, if there is a gap in their numbers."""
     folder = Path(external_assets_folder)
     uris = [
         ensure_uri(folder / f"multipart_hdf5/dataset_part_{i:06d}.h5") for i in nums
@@ -554,6 +557,11 @@ def test_validate_data_source_assets(external_assets_folder, parameter, nums, ex
             fix_errors=True,
             adapters_by_mimetype={"application/x-hdf5": RecordingHDF5ArrayAdapter},
         )
+
+    if isinstance(expected, str):
+        with pytest.raises(StructureValidationException, match=expected):
+            validate_it()
+        return
 
     valid_data_source, notes = validate_it()
     assert notes[:1] == expected

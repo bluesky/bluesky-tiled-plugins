@@ -244,6 +244,20 @@ def validate_structure(data_client, fix_errors=False) -> list[str]:
     return notes
 
 
+def _gaps_in_asset_numbers(assets) -> list[int]:
+    """The numbers that are absent from the sequences of assets passed to the adapter
+    as lists, each of which is expected to be numbered consecutively."""
+    numbers = collections.defaultdict(set)
+    for asset in assets:
+        if asset.num is not None:
+            numbers[asset.parameter].add(asset.num)
+    return sorted(
+        num
+        for nums in numbers.values()
+        for num in set(range(min(nums), max(nums) + 1)) - nums
+    )
+
+
 def validate_data_source(
     data_source, fix_errors=False, metadata=None, adapters_by_mimetype=None
 ) -> tuple[DataSource, list[str]]:
@@ -375,6 +389,15 @@ def validate_data_source(
 
     # Update structure components
     if structure.shape != true_shape:
+        if gaps := _gaps_in_asset_numbers(data_source.assets):
+            # The files are all there, but the catalog lists fewer of them than were
+            # referenced: a file that is referenced more than once is kept as a single
+            # asset. Changing the shape would then misplace the data that follows it.
+            raise StructureValidationException(
+                f"Shape mismatch: {structure.shape} != {true_shape}, which can not be "
+                "fixed, because the assets are not numbered consecutively (number "
+                f"{gaps[0]} is absent): a file referenced more than once is kept once"
+            )
         if not fix_errors:
             raise StructureValidationException(
                 f"Shape mismatch: {structure.shape} != {true_shape}"
