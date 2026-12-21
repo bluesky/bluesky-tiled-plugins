@@ -10,6 +10,7 @@ from tiled.client.container import DEFAULT_STRUCTURE_CLIENT_DISPATCH, Container
 from tiled.utils import DictView, OneShotCachedMap, Sentinel, node_repr
 
 from ..exporters import build_descriptor_docs
+from ..tracing import tracer
 from ._common import IPYTHON_METHODS, validate_remotely
 
 DATAVALUES = Sentinel("DATAVALUES")
@@ -378,7 +379,14 @@ class BlueskyEventStreamV3(BlueskyEventStream, CompositeClient):
         # Default the leading dimension to "time" so tabular columns align with
         # the internal (zarr) arrays, whose explicit dims already start with
         # "time"; a caller-supplied dim0 still takes precedence.
-        return super().read(variables=variables, dim0=dim0 or "time")
+        with tracer.start_as_current_span(
+            "btp.stream.read",
+            attributes={
+                "btp.stream.name": self.item["id"],
+                "btp.stream.variables": sorted(variables),
+            },
+        ):
+            return super().read(variables=variables, dim0=dim0 or "time")
 
     @property
     def _run(self):

@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import itertools
 import logging
@@ -43,8 +44,10 @@ from tiled.client.dataframe import DataFrameClient
 from tiled.client.utils import handle_error, retry_context
 from tiled.structures.core import Spec
 from tiled.utils import ensure_uri, safe_json_dump
+from opentelemetry import trace
 from packaging.version import Version
 
+from ..tracing import tracer
 from ..utils import truncate_json_overflow, split_table
 from ._dispatcher import Dispatcher
 from ._json_writer import JSONLinesWriter, JSONDictWriter
@@ -705,6 +708,35 @@ class _RunWriter(DocumentRouter):
         self.data_keys: dict[str, DataKey] = {}
         self.access_tags: list[str] | None = None
         self.notes: list[str] = []
+        # The trace span of writing the run, from its Start to its Stop document, and
+        # whether an operation on the run is being traced within it
+        self._span: trace.Span | None = None
+        self._in_traced_operation = False
+
+    @contextlib.contextmanager
+    def _traced(self, name: str, **attributes):
+        """A span of an operation on the run in Tiled, as the current span.
+
+        The documents of a run arrive in separate calls, so the span of the run can not
+        be the current span while they are handled; the span of an operation is made
+        a child of it instead (and of the operation in progress, if any; an error is
+        recorded on all of them). Without a span of the run, nothing is recorded.
+        """
+        if self._span is None:
+            yield
+            return
+        attributes = {k: v for k, v in attributes.items() if v is not None}
+        if self._in_traced_operation:
+            with tracer.start_as_current_span(name, attributes=attributes):
+                yield
+            return
+        self._in_traced_operation = True
+        try:
+            with trace.use_span(self._span):
+                with tracer.start_as_current_span(name, attributes=attributes):
+                    yield
+        finally:
+            self._in_traced_operation = False
 
     def _internal_dims(
         self, desc_name: str, shape: tuple[int | None, ...]
@@ -738,6 +770,14 @@ class _RunWriter(DocumentRouter):
         """Write the internal data table to Tiled and clear the cache."""
 
         desc_name = desc_node.item["id"]  # Name of the descriptor (stream)
+        with self._traced(
+            "btp.internal_data.write", stream=desc_name, rows=len(data_cache)
+        ):
+            self._do_write_internal_data(data_cache, desc_node, desc_name)
+
+    def _do_write_internal_data(
+        self, data_cache: list[dict[str, Any]], desc_node: Container, desc_name: str
+    ):
         # 1. Write internal array data, if any; remove it from the tabular data
         for key in self._int_array_keys[desc_name]:
             arr_lst = [row[key] for row in data_cache if key in row]
@@ -946,6 +986,16 @@ class _RunWriter(DocumentRouter):
         self, node: BaseClient, data_source: DataSource, patch: Patch | None = None
     ):
         """Update DataSource of the node in Tiled corresponding to the StreamResource"""
+        with self._traced(
+            "btp.data_source.update",
+            data_key=node.item["id"],
+            patch_shape=patch.shape if patch else None,
+        ):
+            self._do_update_data_source_for_node(node, data_source, patch)
+
+    def _do_update_data_source_for_node(
+        self, node: BaseClient, data_source: DataSource, patch: Patch | None = None
+    ):
         # Get and set the ID of the existing DataSource record
         data_source.id = node.data_sources()[0].id
 
@@ -981,6 +1031,22 @@ class _RunWriter(DocumentRouter):
         )
 
     def start(self, doc: RunStart):
+        self._span = tracer.start_span(
+            "btp.run.write",
+            attributes={
+                k: v
+                for k, v in (
+                    ("btp.run.uid", doc["uid"]),
+                    ("btp.run.scan_id", doc.get("scan_id")),
+                    ("btp.run.plan_name", doc.get("plan_name")),
+                )
+                if v is not None
+            },
+        )
+        with self._traced("btp.run.start"):
+            self._create_root_node(doc)
+
+    def _create_root_node(self, doc: RunStart):
         doc = copy.copy(doc)
         self.access_tags = doc.pop("tiled_access_tags", None)  # type: ignore
         extra_specs = doc.pop("tiled_specs", None) or []
@@ -1004,7 +1070,10 @@ class _RunWriter(DocumentRouter):
     def _close_stream_tree(self) -> None:
         if self.root_node is None:
             return
+        with self._traced("btp.run.close_streams"):
+            self._do_close_stream_tree()
 
+    def _do_close_stream_tree(self) -> None:
         seen_uris: set[str] = set()
         first_error: Exception | None = None
         for node in itertools.chain(
@@ -1031,7 +1100,13 @@ class _RunWriter(DocumentRouter):
             raise RuntimeError(
                 "RunWriter is not properly initialized: no Start document has been recorded."
             )
+        try:
+            with self._traced("btp.run.stop", exit_status=doc.get("exit_status")):
+                self._finish(doc)
+        finally:
+            self._span.end()
 
+    def _finish(self, doc: RunStop):
         # Write the cached internal data
         for desc_name, data_cache in self._internal_data_cache.items():
             if data_cache:
@@ -1072,9 +1147,10 @@ class _RunWriter(DocumentRouter):
         # Validate the run if requested; this will raise an error if the run is invalid.
         # TODO: Validation in TiledWriter is deprecated and will be removed in a future release.
         if self._validate:
-            self.root_node.validate(
-                ignore_errors=self.ignore_errors, raise_on_error=True
-            )
+            with self._traced("btp.run.validate"):
+                self.root_node.validate(
+                    ignore_errors=self.ignore_errors, raise_on_error=True
+                )
         self._close_stream_tree()
 
     def descriptor(self, doc: EventDescriptor):
@@ -1090,12 +1166,16 @@ class _RunWriter(DocumentRouter):
                 for k, v in doc.items()
                 if k not in {"name", "object_keys", "run_start"}
             }
-            desc_node = self.root_node.create_container(
-                key=desc_name,
-                metadata=truncate_json_overflow(metadata),
-                specs=[Spec("BlueskyEventStream", version="3.0"), Spec("composite")],
-                access_tags=self.access_tags,
-            ).base
+            with self._traced("btp.stream.create", stream=desc_name):
+                desc_node = self.root_node.create_container(
+                    key=desc_name,
+                    metadata=truncate_json_overflow(metadata),
+                    specs=[
+                        Spec("BlueskyEventStream", version="3.0"),
+                        Spec("composite"),
+                    ],
+                    access_tags=self.access_tags,
+                ).base
 
             # Keep track of data_keys for internal array data to be written as zarr or ragged, if any
             for key, val in doc.get("data_keys", {}).items():
@@ -1122,7 +1202,8 @@ class _RunWriter(DocumentRouter):
                 updates[-1].update({"configuration": conf_meta})
             # Update the metadata with the new configuration
             metadata = {"_config_updates": truncate_json_overflow(updates)}
-            desc_node.update_metadata(metadata=metadata, drop_revision=True)
+            with self._traced("btp.stream.update", stream=desc_name):
+                desc_node.update_metadata(metadata=metadata, drop_revision=True)
 
         self._desc_nodes[doc["uid"]] = self._desc_nodes[desc_name] = (
             desc_node  # Keep a reference to the node
@@ -1190,14 +1271,20 @@ class _RunWriter(DocumentRouter):
             else:
                 consolidator = consolidator_factory(sres_doc, desc_node.metadata)
                 data_source = consolidator.get_data_source()
-                sres_node = desc_node.new(
-                    key=consolidator.data_key,
-                    structure_family=data_source.structure_family,
-                    data_sources=[data_source],
-                    metadata={},
-                    specs=[],
-                    access_tags=self.access_tags,
-                )
+                with self._traced(
+                    "btp.data_source.register",
+                    stream=desc_node.item["id"],
+                    data_key=consolidator.data_key,
+                    mimetype=data_source.mimetype,
+                ):
+                    sres_node = desc_node.new(
+                        key=consolidator.data_key,
+                        structure_family=data_source.structure_family,
+                        data_sources=[data_source],
+                        metadata={},
+                        specs=[],
+                        access_tags=self.access_tags,
+                    )
 
             self._consolidators[sres_uid] = self._consolidators[full_data_key] = (
                 consolidator
