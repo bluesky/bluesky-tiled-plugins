@@ -27,6 +27,10 @@ class ValidationException(Exception):
         self.uid = uid
 
 
+class ValidationIncomplete(ValidationException):
+    """The validation did not finish: whether the data is valid is not known."""
+
+
 class ReadingValidationException(ValidationException):
     pass
 

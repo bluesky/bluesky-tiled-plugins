@@ -514,6 +514,12 @@ class BlueskyRunV3(_BlueskyRunSQL):
         -------
         bool
             True if the data structure is valid and reading succeeded, False otherwise.
+
+        Raises
+        ------
+        ValidationIncomplete
+            If the server did not respond to the request to validate the data (the
+            connection was lost or timed out), so that the outcome is not known.
         """
 
         kwargs = dict(

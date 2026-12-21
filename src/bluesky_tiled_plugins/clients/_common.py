@@ -1,10 +1,14 @@
 import warnings
 
 import httpx2
-from tiled.client.utils import handle_error, retry_context
+from tiled.client.utils import (
+    handle_error,
+    retry_context,
+    should_retry_if_unprocessed,
+)
 from tiled.utils import safe_json_dump
 
-from ..writing.validator import ValidationException
+from ..writing.validator import ValidationException, ValidationIncomplete
 
 # There are methods that IPython will try to call.
 # We special-case them because we want to avoid the getattr
@@ -19,8 +23,12 @@ IPYTHON_METHODS = {
 
 
 def request_validation(context, uri, fix_errors, try_reading, ignore_errors):
-    """Ask the server to validate the node at the URI: a run, a stream or a data key."""
-    for attempt in retry_context(context):
+    """Ask the server to validate the node at the URI: a run, a stream or a data key.
+
+    The request is not repeated once the server may have received it: it would start
+    the same validation again, while the first one may still be running.
+    """
+    for attempt in retry_context(context, on=should_retry_if_unprocessed):
         with attempt:
             response = context.http_client.post(
                 uri.replace("/api/v1/metadata/", "/custom/validate/", 1),
@@ -61,13 +69,25 @@ def validate_remotely(
     validation endpoint and `unsupported` is given: it is then called and its result
     returned instead.
 
+    If the server does not respond, for example because the connection is lost or
+    timed out, `ValidationIncomplete` is raised, whatever `raise_on_error`: the data
+    is then not known to be valid or invalid, and the server may still be at work.
+
     Returns True if all the nodes are valid, False otherwise.
     """
-    notes, failure, cause = [], None, None
+    notes, failure, cause, incomplete = [], None, None, False
     for uri in uris:
-        response = request_validation(
-            context, uri, fix_errors, try_reading, ignore_errors
-        )
+        try:
+            response = request_validation(
+                context, uri, fix_errors, try_reading, ignore_errors
+            )
+        except httpx2.TransportError as e:
+            cause, incomplete = e, True
+            failure = (
+                "Remote validation did not complete, its outcome is unknown: "
+                f"{type(e).__name__}: {e}"
+            )
+            break
         try:
             content = handle_error(response).json()
         except httpx2.HTTPStatusError as e:
@@ -85,6 +105,18 @@ def validate_remotely(
             break
 
         notes.extend(content.get("notes", []))
+
+    if incomplete:
+        # The notes on the nodes that validated before are recorded, if the server responds
+        uid = None
+        try:
+            run = get_run()
+            uid = run.item["id"]
+            if notes and write_notes:
+                write_validation_notes(run, notes)
+        except httpx2.TransportError:
+            pass
+        raise ValidationIncomplete(failure, uid) from cause
 
     run = get_run() if failure or (notes and write_notes) else None
 

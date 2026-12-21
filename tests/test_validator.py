@@ -10,6 +10,7 @@ from tiled.client.dataframe import DataFrameClient
 from bluesky_tiled_plugins import TiledWriter
 from bluesky_tiled_plugins.writing.validator import (
     ValidationException,
+    ValidationIncomplete,
     validate_reading,
     validate_structure,
     validate,
@@ -444,6 +445,8 @@ def test_validate_handles_server_responses(client, invalid_run_uid, monkeypatch)
         if not (path := httpx2.URL(url).path).startswith(prefix):
             return post(url, *args, **kwargs)
         status_code, content = responses[path.removeprefix(prefix)]
+        if isinstance(content, Exception):
+            raise content
         request = httpx2.Request("POST", url)
         return httpx2.Response(status_code, json=content, request=request)
 
@@ -478,3 +481,15 @@ def test_validate_handles_server_responses(client, invalid_run_uid, monkeypatch)
     for _ in range(2):
         assert run.validate() is True
         assert client[uid].metadata["notes"] == ["Fixed key2", "Fixed run"]
+
+    # If the server does not respond, the outcome is unknown, which is neither valid
+    # nor invalid; the notes on the data keys validated before are still not lost
+    responses["/primary/det-key1"] = (None, httpx2.RemoteProtocolError("Disconnected"))
+    responses["/primary/det-key2"] = (200, {"valid": True, "notes": ["Fixed again"]})
+    for raise_on_error in (False, True):
+        with pytest.raises(ValidationIncomplete, match="Disconnected") as info:
+            stream.validate(
+                keys=["det-key2", "det-key1"], raise_on_error=raise_on_error
+            )
+        assert info.value.uid == uid
+    assert client[uid].metadata["notes"] == ["Fixed key2", "Fixed run", "Fixed again"]
