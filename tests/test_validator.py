@@ -558,4 +558,7 @@ def test_validate_data_source_assets(external_assets_folder, parameter, nums, ex
     valid_data_source, notes = validate_it()
     assert notes[:1] == expected
     assert RecordingHDF5ArrayAdapter.uris == [tuple(uris)]
+    # The size of every asset is found, and the chunks of the data in the files are
+    # recorded, for the server to read a part of it without opening them all
     assert all(asset.size for asset in valid_data_source.assets)
+    assert valid_data_source.properties == {"chunks": [[1] * len(nums), [13], [17]]}

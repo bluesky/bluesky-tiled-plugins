@@ -212,14 +212,16 @@ def validate_structure(data_client, fix_errors=False) -> list[str]:
             A list of human-readable notes describing any fixes applied during validation.
     """
 
+    data_source = data_client.data_sources()[0]
+    properties = copy.deepcopy(data_source.properties)
     valid_data_source, notes = validate_data_source(
-        data_source=data_client.data_sources()[0],
+        data_source=data_source,
         fix_errors=fix_errors,
         metadata=data_client.metadata,
     )
 
     # Update the data source on the server if any fixes were applied
-    if notes:
+    if notes or valid_data_source.properties != properties:
         # Backompatibility: if the server is older than 0.2.4,
         # it can not accept the "properties" field in the data source.
         # This can be removed in later releases.
@@ -354,6 +356,7 @@ def validate_data_source(
     # If this resource has the `frame_per_point`/`multiplier` parameter, the true shape of
     # the data is expected to be (num_events, multiplier, *rest) and needs to be adjusted,
     # but only if the original shape in the file is divisible by the multiplier.
+    reshaped = False
     if multiplier := (metadata or {}).get("frame_per_point"):
         if not (orig_shape[0] % multiplier):
             true_shape = (orig_shape[0] // multiplier, multiplier, *orig_shape[1:])
@@ -362,7 +365,13 @@ def validate_data_source(
                 (multiplier,),
                 *orig_chunks[1:],
             )
-            data_source.properties.update({"chunks": orig_chunks})
+            reshaped = True
+
+    # Record the chunks of the data as it is stored, if they can not be told from the
+    # structure, or if the data is in several files: the server then need not open them
+    # all to read a part of the data.
+    if reshaped or len(data_assets) > 1:
+        data_source.properties["chunks"] = [list(dim) for dim in orig_chunks]
 
     # Update structure components
     if structure.shape != true_shape:
