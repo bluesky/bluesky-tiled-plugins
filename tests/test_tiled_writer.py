@@ -27,7 +27,10 @@ from bluesky.protocols import (
 from event_model.documents.event_descriptor import DataKey
 from event_model.documents.stream_datum import StreamDatum
 from event_model.documents.stream_resource import StreamResource
+import tiled.catalog
+import tiled.client
 from tiled.client import record_history
+from tiled.server.app import build_app
 from tiled.client.utils import ClientError
 from tiled.structures.core import Spec
 from tiled.utils import safe_json_dump
@@ -916,6 +919,239 @@ def test_streams_with_no_events(client, external_assets_folder):
     assert client[uid]["primary"].read() is not None
     assert client[uid]["primary"].read().data_vars == {}
     assert client[uid]["primary"].metadata is not None
+
+
+@pytest.fixture(scope="module")
+def concurrent_client(tmp_path_factory):
+    """The client of a server whose catalog is a file.
+
+    A catalog in memory has a single database connection, which concurrent requests
+    would share: it cannot be written by several threads at a time.
+    """
+    tmp_path = tmp_path_factory.mktemp("tiled_file_catalog")
+    catalog = tiled.catalog.from_uri(
+        f"sqlite:///{tmp_path}/catalog.db",
+        init_if_not_exists=True,
+        writable_storage={
+            "filesystem": str(tmp_path),
+            "sql": f"duckdb:///{tmp_path}/test.db",
+        },
+        readable_storage=[str(tmp_path.parent)],
+    )
+    with tiled.client.Context.from_app(build_app(catalog)) as context:
+        yield tiled.client.from_context(context)
+
+
+def _write_sample_run(client, external_assets_folder, fname, **kwargs):
+    "Write a sample run with TiledWriter; return the run and the requests made."
+    tw = TiledWriter(client, **kwargs)
+    with record_history() as history:
+        for item in render_templated_documents(fname + ".json", external_assets_folder):
+            if item["name"] == "start":
+                uid = item["doc"]["uid"]
+            tw(**item)
+    return client[uid], history.requests
+
+
+def _requests_to(requests, method, endpoint):
+    return [
+        req
+        for req in requests
+        if req.method == method and f"/api/v1/{endpoint}/" in req.url.path
+    ]
+
+
+def _registrations(requests):
+    """The requests that register a node of external data, by the path of the node.
+
+    A node that has no assets yet is not registered at the `register` endpoint.
+    """
+    registrations = {}
+    for req in requests:
+        if req.method != "POST":
+            continue
+        body = json.loads(req.content)
+        if any(ds["management"] == "external" for ds in body["data_sources"]):
+            path = req.url.path.split("/", 4)[4]  # after /api/v1/<endpoint>/
+            registrations[f"{path}/{body['id']}"] = body
+    return registrations
+
+
+def _assert_same_data(run, expected, same_order=True):
+    "Check that two runs have the same streams, data keys, metadata, structure and data."
+    assert set(run) == set(expected)
+    for stream_name, expected_stream in expected.items():
+        stream = run[stream_name]
+        if same_order:
+            assert list(stream.base) == list(expected_stream.base)
+        assert set(stream.base) == set(expected_stream.base)
+        for key, expected_node in expected_stream.base.items():
+            node = stream.base[key]
+            assert node.metadata == expected_node.metadata
+            assert node.structure() == expected_node.structure()
+            for ds, expected_ds in zip(
+                node.include_data_sources().data_sources(),
+                expected_node.include_data_sources().data_sources(),
+                strict=True,
+            ):
+                assert ds.mimetype == expected_ds.mimetype
+                assert ds.management == expected_ds.management
+                if ds.management != "external":
+                    continue  # the storage of each internal table is its own
+                assert ds.parameters == expected_ds.parameters
+                assert ds.properties == expected_ds.properties
+                assert [(a.data_uri, a.parameter, a.num) for a in ds.assets] == [
+                    (a.data_uri, a.parameter, a.num) for a in expected_ds.assets
+                ]
+            np.testing.assert_array_equal(node.read(), expected_node.read())
+
+
+SAMPLE_RUNS_WITH_EXTERNAL_DATA = [
+    "external_assets",
+    "external_assets_legacy",
+    "external_assets_multipart_hdf5",
+    "external_assets_shared_resource",
+    "external_assets_single_key_two_files",
+]
+
+
+@pytest.mark.parametrize("fname", SAMPLE_RUNS_WITH_EXTERNAL_DATA)
+def test_external_nodes_registered_with_metadata(client, external_assets_folder, fname):
+    """The metadata of a node of external data is set when the node is registered"""
+    run, requests = _write_sample_run(client, external_assets_folder, fname)
+
+    # Only the metadata of the run is updated, with its Stop document.
+    patched = [req.url.path for req in _requests_to(requests, "PATCH", "metadata")]
+    assert patched == [urlparse(run.uri).path]
+    registrations = _registrations(requests)
+    assert registrations
+    for path, body in registrations.items():
+        assert body["metadata"] == client[path].metadata
+    if fname == "external_assets_legacy":
+        assert [body["metadata"] for body in registrations.values()] == [
+            {"spec": "AD_HDF5_SWMR_STREAM", "frame_per_point": 1}
+        ]
+
+
+@pytest.mark.parametrize("fname", SAMPLE_RUNS_WITH_EXTERNAL_DATA)
+@pytest.mark.parametrize("max_workers", [1, 4])
+def test_not_streaming(
+    client, concurrent_client, external_assets_folder, fname, max_workers
+):
+    """With streaming=False, a node of external data that is written at the end of the
+    run is registered once, with its complete data, and not updated"""
+    if max_workers > 1:
+        client = concurrent_client
+    expected, requests = _write_sample_run(
+        client, external_assets_folder, fname, batch_size=1000
+    )
+    num_nodes = len(_registrations(requests))
+    assert len(_requests_to(requests, "PUT", "data_source")) == num_nodes > 0
+
+    run, requests = _write_sample_run(
+        client,
+        external_assets_folder,
+        fname,
+        batch_size=1000,
+        streaming=False,
+        max_workers=max_workers,
+    )
+    assert len(_registrations(requests)) == num_nodes
+    assert not _requests_to(requests, "PUT", "data_source")
+    _assert_same_data(run, expected, same_order=(max_workers == 1))
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_node_registered_during_the_run_is_updated_at_its_end(
+    concurrent_client, external_assets_folder, streaming
+):
+    """A node that was registered when a batch was written during the run is updated
+    at the end of the run, whether streaming or not"""
+    client = concurrent_client
+    expected, _ = _write_sample_run(
+        client, external_assets_folder, "external_assets", batch_size=1
+    )
+    run, requests = _write_sample_run(
+        client,
+        external_assets_folder,
+        "external_assets",
+        batch_size=2,
+        streaming=streaming,
+        max_workers=3,
+    )
+    # 3 data keys of 3 rows each: registered when the first 2 rows are written
+    assert len(_registrations(requests)) == 3
+    assert len(_requests_to(requests, "PUT", "data_source")) == 6
+    _assert_same_data(run, expected)
+
+
+@pytest.mark.parametrize("max_workers", [1, 4])
+def test_streams_closed_in_one_request(
+    concurrent_client, external_assets_folder, max_workers, monkeypatch
+):
+    """The streams of a run are closed in one request or, on a server that is too old
+    for that, one by one: those of its data nodes, of its streams, then its own"""
+    from packaging.version import Version
+
+    from bluesky_tiled_plugins.writing import tiled_writer
+
+    client = concurrent_client
+    server_version = Version(client.context.server_info.library_version)
+    if server_version >= tiled_writer.RECURSIVE_STREAM_CLOSE_VERSION:
+        run, requests = _write_sample_run(
+            client, external_assets_folder, "external_assets", max_workers=max_workers
+        )
+        (close,) = _requests_to(requests, "DELETE", "stream/close")
+        assert close.url.path == urlparse(run.uri).path.replace(
+            "/metadata/", "/stream/close/", 1
+        )
+        assert close.url.params["recursive"] == "true"
+
+    monkeypatch.setattr(tiled_writer, "RECURSIVE_STREAM_CLOSE_VERSION", Version("9999"))
+    run, requests = _write_sample_run(
+        client, external_assets_folder, "external_assets", max_workers=max_workers
+    )
+    closes = _requests_to(requests, "DELETE", "stream/close")
+    assert not any("recursive" in req.url.params for req in closes)
+    closed = [req.url.path.split(run.item["id"], 1)[1].strip("/") for req in closes]
+    data_nodes = {
+        f"{stream_name}/{key}"
+        for stream_name, stream in run.items()
+        for key in stream.base
+    }
+    num_nodes = len(data_nodes)
+    assert len(closed) == num_nodes + len(run) + 1
+    assert set(closed[:num_nodes]) == data_nodes
+    assert set(closed[num_nodes:-1]) == set(run)
+    assert closed[-1] == ""
+
+
+def test_max_workers(concurrent_client, external_assets_folder, monkeypatch):
+    "All the nodes are written, then the first error is raised"
+    client = concurrent_client
+    with pytest.raises(ValueError, match="max_workers"):
+        TiledWriter(client, max_workers=0)
+
+    tw = TiledWriter(client, batch_size=1000, streaming=False, max_workers=4)
+    registered = []
+    from tiled.client.container import Container
+
+    original_new = Container.new
+
+    def failing_new(self, *args, **kwargs):
+        if kwargs.get("data_sources"):
+            registered.append(kwargs["key"])
+            if kwargs["key"] in ("det-key1", "det-key3"):
+                raise RuntimeError(f"cannot register {kwargs['key']}")
+        return original_new(self, *args, **kwargs)
+
+    monkeypatch.setattr(Container, "new", failing_new)
+    with pytest.raises(RuntimeError, match="cannot register det-key1"):
+        for item in render_templated_documents(
+            "external_assets.json", external_assets_folder
+        ):
+            tw(**item)
+    assert sorted(registered) == ["det-key1", "det-key2", "det-key3"]
 
 
 @pytest.mark.parametrize("include_data_sources", [True, False])
