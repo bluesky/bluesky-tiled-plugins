@@ -409,7 +409,7 @@ def test_validate_remote_stream_and_data_key(
 
 @pytest.fixture
 def streaming_client(tmp_path):
-    """The client of a server that validates remotely and has a streaming cache."""
+    """A client connected to a server with remote validation and a streaming cache."""
     catalog = tiled.catalog.in_memory(
         writable_storage={
             "filesystem": str(tmp_path),
@@ -427,8 +427,8 @@ def streaming_client(tmp_path):
 def test_validate_remote_closes_the_stream_it_updates(
     streaming_client, external_assets_folder
 ):
-    """The server publishes the data source that validation has fixed on the stream of
-    its node, and then closes that stream."""
+    """When validation fixes a data source, the server publishes the update on the
+    node's stream and then closes that stream."""
     client = streaming_client
     uid = _write_invalid_run(client, external_assets_folder)
     updates, closed = queue.Queue(), queue.Queue()
@@ -439,7 +439,7 @@ def test_validate_remote_closes_the_stream_it_updates(
     def on_closed(subscription):
         closed.put(subscription)
 
-    # The writer has closed the streams of the run: follow what comes after that
+    # The writer already closed the run's streams; subscribe to what follows.
     subscription = client[uid]["primary"].base["det-key2"].subscribe()
     subscription.new_data.add_callback(on_update)
     subscription.stream_closed.add_callback(on_closed)

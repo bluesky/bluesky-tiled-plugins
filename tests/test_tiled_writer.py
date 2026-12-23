@@ -923,10 +923,10 @@ def test_streams_with_no_events(client, external_assets_folder):
 
 @pytest.fixture(scope="module")
 def concurrent_client(tmp_path_factory):
-    """The client of a server whose catalog is a file.
+    """A client connected to a server with a file-based catalog.
 
-    A catalog in memory has a single database connection, which concurrent requests
-    would share: it cannot be written by several threads at a time.
+    An in-memory catalog shares one database connection between all requests, so
+    it is not safe for writing from several threads.
     """
     tmp_path = tmp_path_factory.mktemp("tiled_file_catalog")
     catalog = tiled.catalog.from_uri(
@@ -962,9 +962,9 @@ def _requests_to(requests, method, endpoint):
 
 
 def _registrations(requests):
-    """The requests that register a node of external data, by the path of the node.
+    """Requests that register an external data node, keyed by the node's path.
 
-    A node that has no assets yet is not registered at the `register` endpoint.
+    Nodes without assets are created through `metadata`, not the `register` endpoint.
     """
     registrations = {}
     for req in requests:
@@ -997,7 +997,7 @@ def _assert_same_data(run, expected, same_order=True):
                 assert ds.mimetype == expected_ds.mimetype
                 assert ds.management == expected_ds.management
                 if ds.management != "external":
-                    continue  # the storage of each internal table is its own
+                    continue  # each internal table has its own storage
                 assert ds.parameters == expected_ds.parameters
                 assert ds.properties == expected_ds.properties
                 assert [(a.data_uri, a.parameter, a.num) for a in ds.assets] == [
@@ -1017,10 +1017,10 @@ SAMPLE_RUNS_WITH_EXTERNAL_DATA = [
 
 @pytest.mark.parametrize("fname", SAMPLE_RUNS_WITH_EXTERNAL_DATA)
 def test_external_nodes_registered_with_metadata(client, external_assets_folder, fname):
-    """The metadata of a node of external data is set when the node is registered"""
+    """External data nodes get their metadata when they are registered"""
     run, requests = _write_sample_run(client, external_assets_folder, fname)
 
-    # Only the metadata of the run is updated, with its Stop document.
+    # The only metadata update is the Stop document on the run.
     patched = [req.url.path for req in _requests_to(requests, "PATCH", "metadata")]
     assert patched == [urlparse(run.uri).path]
     registrations = _registrations(requests)
@@ -1038,8 +1038,8 @@ def test_external_nodes_registered_with_metadata(client, external_assets_folder,
 def test_not_streaming(
     client, concurrent_client, external_assets_folder, fname, max_workers
 ):
-    """With streaming=False, a node of external data that is written at the end of the
-    run is registered once, with its complete data, and not updated"""
+    """With streaming=False, an external data node written at the end of the run
+    is registered once, with its complete data, and never updated"""
     if max_workers > 1:
         client = concurrent_client
     expected, requests = _write_sample_run(
@@ -1065,8 +1065,8 @@ def test_not_streaming(
 def test_node_registered_during_the_run_is_updated_at_its_end(
     concurrent_client, external_assets_folder, streaming
 ):
-    """A node that was registered when a batch was written during the run is updated
-    at the end of the run, whether streaming or not"""
+    """A node registered during the run (when a batch was written) is updated at
+    the end of the run, with or without streaming"""
     client = concurrent_client
     expected, _ = _write_sample_run(
         client, external_assets_folder, "external_assets", batch_size=1
@@ -1089,8 +1089,8 @@ def test_node_registered_during_the_run_is_updated_at_its_end(
 def test_streams_closed_in_one_request(
     concurrent_client, external_assets_folder, max_workers, monkeypatch
 ):
-    """The streams of a run are closed in one request or, on a server that is too old
-    for that, one by one: those of its data nodes, of its streams, then its own"""
+    """Streams are closed in one request, or one by one on an older server:
+    data nodes first, then the stream containers, then the run"""
     from packaging.version import Version
 
     from bluesky_tiled_plugins.writing import tiled_writer
@@ -1127,14 +1127,14 @@ def test_streams_closed_in_one_request(
 
 
 def _closed_one_by_one(run, requests):
-    "The paths, in the run, of the nodes whose streams were closed, each by a request"
+    "Paths (within the run) of the nodes that were closed by individual requests"
     closes = _requests_to(requests, "DELETE", "stream/close")
     assert not any("recursive" in req.url.params for req in closes)
     return [req.url.path.split(run.item["id"], 1)[1].strip("/") for req in closes]
 
 
 def _data_nodes(run):
-    "The paths, in the run, of its data nodes and of those that hold external data"
+    "Paths (within the run) of all data nodes, and of the external data nodes"
     nodes = {
         f"{stream_name}/{key}": node.include_data_sources().data_sources()[0]
         for stream_name, stream in run.items()
@@ -1152,8 +1152,8 @@ def _data_nodes(run):
 def test_stream_not_closed_for_node_without_one(
     concurrent_client, external_assets_folder, max_workers, monkeypatch
 ):
-    """When the streams are closed one by one, none is closed for a node of external
-    data that was registered with its complete data and not updated since"""
+    """When closing streams one by one, an external data node that was registered
+    with its complete data and never updated is skipped"""
     from packaging.version import Version
 
     from bluesky_tiled_plugins.writing import tiled_writer
@@ -1180,7 +1180,7 @@ def test_stream_not_closed_for_node_without_one(
     closed = _closed_one_by_one(run, requests)
     assert sorted(closed) == sorted([*nodes, *run, ""])
 
-    # Validation, here by the client, updates a node on its own
+    # Validation (done by the client here) may update any node
     run, requests = _write_sample_run(
         client,
         external_assets_folder,
@@ -1194,7 +1194,7 @@ def test_stream_not_closed_for_node_without_one(
 
 
 def test_max_workers(concurrent_client, external_assets_folder, monkeypatch):
-    "All the nodes are written, then the first error is raised"
+    "All nodes are written even if one fails; the first error is then raised"
     client = concurrent_client
     with pytest.raises(ValueError, match="max_workers"):
         TiledWriter(client, max_workers=0)
