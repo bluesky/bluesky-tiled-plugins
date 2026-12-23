@@ -709,6 +709,10 @@ class _RunWriter(DocumentRouter):
         self._full_data_keys: dict[str, str] = {}
         self._sres_desc_nodes: dict[str, Container] = {}
         self._sres_metadata: dict[str, dict[str, Any]] = {}
+        # The uris of the nodes of external data that were updated after they were
+        # registered. Tiled publishes an update on the stream of the node itself (and
+        # the registration of a node on the stream of its parent).
+        self._updated_sres_uris: set[str] = set()
         self._internal_data_cache: dict[str, list[dict[str, Any]]] = defaultdict(list)
         # sres_uid : (concatenated) StreamDatum
         self._external_data_cache: dict[str, StreamDatum] = {}
@@ -1024,6 +1028,7 @@ class _RunWriter(DocumentRouter):
         self, node: BaseClient, data_source: DataSource, patch: Patch | None = None
     ):
         """Update DataSource of the node in Tiled corresponding to the StreamResource"""
+        self._updated_sres_uris.add(node.uri)
         with self._traced(
             "btp.data_source.update",
             data_key=node.item["id"],
@@ -1115,14 +1120,21 @@ class _RunWriter(DocumentRouter):
         if self._close_all_streams_at_once():
             return
         # Close the streams one by one: those of the data nodes, then those of the
-        # streams of the run, then that of the run.
+        # streams of the run, then that of the run. A node of external data that was
+        # registered with its complete data (see `streaming`) and not updated since
+        # has no stream to close: nothing was published on it, and closing it would
+        # only start one. Validation may have updated any of them.
         seen_uris: set[str] = set()
         levels: list[list[BaseClient]] = []
         for nodes in (
             itertools.chain(
                 self._internal_arrays.values(),
                 self._internal_tables.values(),
-                self._sres_nodes.values(),
+                (
+                    node
+                    for node in self._sres_nodes.values()
+                    if self._validate or node.uri in self._updated_sres_uris
+                ),
             ),
             self._desc_nodes.values(),
             (self.root_node,),
@@ -1242,6 +1254,10 @@ class _RunWriter(DocumentRouter):
             ],
         )
 
+        # Concurrent requests are more than some servers can handle (see `max_workers`)
+        if self._max_workers > 1:
+            self._check_sres_nodes()
+
         # Write the stop document to the metadata, include notes from the normalizer, if any
         notes = list(dict.fromkeys(doc.pop("_run_normalizer_notes", []) + self.notes))
         md_update = {"stop": doc, **({"notes": notes} if notes else {})}
@@ -1255,6 +1271,35 @@ class _RunWriter(DocumentRouter):
                     ignore_errors=self.ignore_errors, raise_on_error=True
                 )
         self._close_stream_tree()
+
+    def _check_sres_nodes(self) -> None:
+        """Check that the nodes of all the data_keys with external data are in Tiled
+
+        Each stream that has external data is listed, which takes one request for
+        every 100 nodes in it. An error is raised if a node is not listed in its stream.
+        """
+        data_keys: dict[str, set[str]] = defaultdict(set)  # by the uri of the stream
+        desc_nodes: dict[str, Container] = {}
+        for full_data_key, desc_node in self._sres_desc_nodes.items():
+            desc_nodes[desc_node.uri] = desc_node
+            data_keys[desc_node.uri].add(self._consolidators[full_data_key].data_key)
+
+        missing: list[str] = []
+        for uri, desc_node in desc_nodes.items():
+            desc_name = desc_node.item["id"]
+            with self._traced(
+                "btp.stream.check", stream=desc_name, data_keys=len(data_keys[uri])
+            ):
+                found = set(desc_node.keys())
+            missing.extend(
+                f"{desc_name}/{data_key}" for data_key in sorted(data_keys[uri] - found)
+            )
+        if missing:
+            raise RuntimeError(
+                f"Tiled does not have {len(missing)} of the nodes of external data that "
+                f"were written to it: {', '.join(missing)}. The server may not be able to "
+                "handle concurrent writes (max_workers > 1)."
+            )
 
     def descriptor(self, doc: EventDescriptor):
         desc_name = doc["name"]  # Name of the descriptor/stream
@@ -1523,7 +1568,9 @@ class TiledWriter:
             migrating existing data. A node of external data that is only written at the end of the run
             (see `batch_size`) is then registered with its complete data, in one request, instead of being
             registered empty and then updated. Subscribers are told of the new node, but not of new data
-            in it, which is why this is not the default.
+            in it, which is why this is not the default. Such a node has no stream of its own, so none
+            is closed for it at the end of the run, unless the server closes the streams of all the
+            nodes of the run at once.
         max_workers : int
             The number of threads that write the nodes of external data at the end of a run (default 1:
             they are written one by one). The documents are always handled one at a time, in the order
@@ -1532,7 +1579,10 @@ class TiledWriter:
             Stop document is recorded and the streams are closed. With more than one worker, the nodes
             of a stream are not created in the order of its data_keys, which is the order in which
             Tiled lists them. The server must be able to handle concurrent writes: one whose catalog
-            is a SQLite database in memory, as in tests and demonstrations, is not.
+            is a SQLite database in memory, as in tests and demonstrations, is not. With more than
+            one worker, each stream that has external data is therefore listed before the Stop
+            document is recorded (one more request, or one for every 100 nodes of the stream), and
+            an error is raised if a node that was written is not in it.
         """
 
         self.client = client.include_data_sources()
