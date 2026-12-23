@@ -1017,13 +1017,17 @@ SAMPLE_RUNS_WITH_EXTERNAL_DATA = [
 
 
 @pytest.mark.parametrize("fname", SAMPLE_RUNS_WITH_EXTERNAL_DATA)
-def test_external_nodes_registered_with_metadata(client, external_assets_folder, fname):
-    """External data nodes get their metadata when they are registered"""
+def test_metadata_set_at_registration_and_one_close_request(
+    client, external_assets_folder, fname
+):
+    """External data nodes get their metadata when they are registered, and all
+    nodes of the run are closed in one request"""
     run, requests = _write_sample_run(client, external_assets_folder, fname)
+    run_path = urlparse(run.uri).path
 
     # The only metadata update is the Stop document on the run.
     patched = [req.url.path for req in _requests_to(requests, "PATCH", "metadata")]
-    assert patched == [urlparse(run.uri).path]
+    assert patched == [run_path]
     registrations = _registrations(requests)
     assert registrations
     for path, body in registrations.items():
@@ -1033,16 +1037,17 @@ def test_external_nodes_registered_with_metadata(client, external_assets_folder,
             {"spec": "AD_HDF5_SWMR_STREAM", "frame_per_point": 1}
         ]
 
+    (close,) = _requests_to(requests, "DELETE", "stream/close")
+    assert close.url.path == run_path.replace("/metadata/", "/stream/close/", 1)
+    assert close.url.params["recursive"] == "true"
+
 
 @pytest.mark.parametrize("fname", SAMPLE_RUNS_WITH_EXTERNAL_DATA)
 @pytest.mark.parametrize("max_workers", [1, 4])
-def test_not_streaming(
-    client, concurrent_client, external_assets_folder, fname, max_workers
-):
+def test_not_streaming(concurrent_client, external_assets_folder, fname, max_workers):
     """With streaming=False, an external data node written at the end of the run
     is registered once, with its complete data, and never updated"""
-    if max_workers > 1:
-        client = concurrent_client
+    client = concurrent_client
     expected, requests = _write_sample_run(
         client, external_assets_folder, fname, batch_size=1000
     )
@@ -1099,97 +1104,60 @@ def older_server(monkeypatch):
     monkeypatch.setattr(BaseClient, "close_stream", close_only_this_node)
 
 
-def test_streams_closed_in_one_request(concurrent_client, external_assets_folder):
-    run, requests = _write_sample_run(
-        concurrent_client, external_assets_folder, "external_assets"
-    )
-    (close,) = _requests_to(requests, "DELETE", "stream/close")
-    assert close.url.path == urlparse(run.uri).path.replace(
-        "/metadata/", "/stream/close/", 1
-    )
-    assert close.url.params["recursive"] == "true"
-
-
-@pytest.mark.parametrize("max_workers", [1, 4])
-def test_streams_closed_one_by_one_on_older_server(
-    concurrent_client, external_assets_folder, max_workers, older_server
-):
-    """An older server closes only the run. The writer then closes the data
-    nodes, and after them the event stream nodes."""
-    run, requests = _write_sample_run(
-        concurrent_client,
-        external_assets_folder,
-        "external_assets",
-        max_workers=max_workers,
-    )
-    closed = _closed_one_by_one(run, requests)
-    data_nodes, _ = _data_nodes(run)
-    assert closed[0] == ""
-    assert set(closed[1 : 1 + len(data_nodes)]) == data_nodes
-    assert set(closed[1 + len(data_nodes) :]) == set(run)
-    assert len(closed) == 1 + len(data_nodes) + len(run)
-
-
-def _closed_one_by_one(run, requests):
-    "Paths (within the run) of the nodes that were closed by individual requests"
-    closes = _requests_to(requests, "DELETE", "stream/close")
-    assert not any("recursive" in req.url.params for req in closes)
-    return [req.url.path.split(run.item["id"], 1)[1].strip("/") for req in closes]
-
-
-def _data_nodes(run):
-    "Paths (within the run) of all data nodes, and of the external data nodes"
-    nodes = {
-        f"{stream_name}/{key}": node.include_data_sources().data_sources()[0]
-        for stream_name, stream in run.items()
-        for key, node in stream.base.items()
-    }
-    external = {path for path, ds in nodes.items() if ds.management == "external"}
-    return set(nodes), external
-
-
 @pytest.mark.filterwarnings("ignore::UserWarning")
 @pytest.mark.filterwarnings(
     "ignore:The .validate. argument of TiledWriter is deprecated:DeprecationWarning"
 )
 @pytest.mark.parametrize("max_workers", [1, 4])
-def test_stream_not_closed_for_node_without_one(
-    concurrent_client, external_assets_folder, max_workers, older_server
+@pytest.mark.parametrize(
+    ("kwargs", "external_closed"),
+    [
+        ({}, True),
+        # Registered at the end of the run with their complete data: never updated.
+        ({"streaming": False, "batch_size": 1000}, False),
+        # Registered during the run and updated at its end.
+        ({"streaming": False, "batch_size": 2}, True),
+        # Validation (done by the client here) may update any node.
+        ({"streaming": False, "batch_size": 1000, "validate": True}, True),
+    ],
+    ids=["streaming", "not-streaming", "not-streaming-updated", "validated"],
+)
+def test_nodes_closed_one_by_one_on_older_server(
+    concurrent_client,
+    external_assets_folder,
+    older_server,
+    max_workers,
+    kwargs,
+    external_closed,
 ):
-    """When closing nodes one by one, an external data node that was registered
-    with its complete data and never updated is skipped"""
-    client = concurrent_client
-    kwargs = {"streaming": False, "max_workers": max_workers}
-
-    # Registered at the end of the run
+    """An older server closes only the run. The writer then closes the data
+    nodes, and after them the event stream nodes. It skips external data nodes
+    that were never updated."""
     run, requests = _write_sample_run(
-        client, external_assets_folder, "external_assets", batch_size=1000, **kwargs
-    )
-    nodes, external = _data_nodes(run)
-    assert external and nodes - external
-    assert not _requests_to(requests, "PUT", "data_source")
-    closed = _closed_one_by_one(run, requests)
-    assert sorted(closed) == sorted([*(nodes - external), *run, ""])
-
-    # Registered during the run and updated at its end
-    run, requests = _write_sample_run(
-        client, external_assets_folder, "external_assets", batch_size=2, **kwargs
-    )
-    assert _requests_to(requests, "PUT", "data_source")
-    closed = _closed_one_by_one(run, requests)
-    assert sorted(closed) == sorted([*nodes, *run, ""])
-
-    # Validation (done by the client here) may update any node
-    run, requests = _write_sample_run(
-        client,
+        concurrent_client,
         external_assets_folder,
         "external_assets",
-        batch_size=1000,
-        validate=True,
+        max_workers=max_workers,
         **kwargs,
     )
-    closed = _closed_one_by_one(run, requests)
-    assert sorted(closed) == sorted([*nodes, *run, ""])
+    data_sources = {
+        f"{stream_name}/{key}": node.include_data_sources().data_sources()[0]
+        for stream_name, stream in run.items()
+        for key, node in stream.base.items()
+    }
+    external = {
+        path for path, ds in data_sources.items() if ds.management == "external"
+    }
+    assert external and set(data_sources) - external
+    data_nodes = set(data_sources) if external_closed else set(data_sources) - external
+
+    closes = _requests_to(requests, "DELETE", "stream/close")
+    assert not any("recursive" in req.url.params for req in closes)
+    closed = [req.url.path.split(run.item["id"], 1)[1].strip("/") for req in closes]
+    assert closed[0] == ""
+    assert set(closed[1 : 1 + len(data_nodes)]) == data_nodes
+    assert set(closed[1 + len(data_nodes) :]) == set(run)
+    assert len(closed) == 1 + len(data_nodes) + len(run)
 
 
 def test_max_workers(concurrent_client, external_assets_folder, monkeypatch):
