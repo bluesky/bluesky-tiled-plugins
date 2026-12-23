@@ -73,8 +73,11 @@ MAX_ARRAY_SIZE = 16
 MAX_TABLE_COLUMNS = 1024
 
 # The first version of the Tiled server that closes the streams of a node and of all
-# the nodes below it in one request. An older server ignores the request to do so.
-RECURSIVE_STREAM_CLOSE_VERSION = Version("0.2.26.dev0")
+# the nodes below it in one request. An older server ignores the request to do so and
+# closes the stream of that node alone. This is a release and not a development
+# version: a server built from a commit after the previous release reports
+# "0.2.26.dev..." whether or not it has this.
+RECURSIVE_STREAM_CLOSE_VERSION = Version("0.2.26")
 
 # Disallow using reserved words as data_keys identifiers
 # Related: https://github.com/bluesky/event-model/pull/223
@@ -1165,7 +1168,9 @@ class _RunWriter(DocumentRouter):
     def _close_all_streams_at_once(self) -> bool:
         """Close the streams of the run and of all the nodes in it, in one request.
 
-        Returns False, having closed nothing, if the server is too old to do this.
+        Returns False if the server cannot do this. Nothing is closed then, unless
+        the server reports a version that can and still ignores the request: it has
+        closed the stream of the run, which is closed again after those of its nodes.
         """
         node = cast("Container", self.root_node)
         server_version = Version(node.context.server_info.library_version)
