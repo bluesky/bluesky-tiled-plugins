@@ -7,7 +7,7 @@ import math
 from collections import defaultdict, deque, namedtuple
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import posixpath
 from typing import Any, Optional, cast
 import warnings
@@ -662,6 +662,20 @@ class RunNormalizer(DocumentRouter):
         self.dispatcher.unsubscribe(token)
 
 
+@dataclass
+class _ExternalNode:
+    """The external data of one data_key of a stream, and its node in Tiled"""
+
+    consolidator: ConsolidatorBase
+    desc_node: Container  # the stream node that contains the node
+    node: BaseClient | None = None  # None until the node is registered in Tiled
+    metadata: dict[str, Any] | None = None  # metadata the node was registered with
+    # True once the data source was updated after registration. Only then does the
+    # node have an active stream: Tiled publishes an update on the node's own
+    # stream, but a registration on the stream of the parent.
+    updated: bool = False
+
+
 class _RunWriter(DocumentRouter):
     def __init__(
         self,
@@ -696,9 +710,6 @@ class _RunWriter(DocumentRouter):
         self._desc_nodes: dict[
             str, Container
         ] = {}  # references to the descriptor nodes by their uid's and names
-        self._sres_nodes: dict[
-            str, BaseClient
-        ] = {}  # references to the external data nodes by desc_name + data_key
         self._internal_tables: dict[
             str, DataFrameClient
         ] = {}  # references to the internal tables by desc_names
@@ -706,21 +717,10 @@ class _RunWriter(DocumentRouter):
             str, ArrayClient
         ] = {}  # refs to the internal arrays by desc_name/data_key
         self._stream_resource_cache: dict[str, StreamResource] = {}
-        self._consolidators: dict[str, ConsolidatorBase] = {}
-        # An external data node may be registered later than its Consolidator is
-        # created, so we keep what is needed to register it. `full_data_key` is
-        # desc_name + data_key.
-        self._full_data_keys: dict[str, str] = {}  # sres_uid -> full_data_key
-        self._sres_desc_nodes: dict[
-            str, Container
-        ] = {}  # full_data_key -> parent stream node
-        self._sres_metadata: dict[
-            str, dict[str, Any]
-        ] = {}  # full_data_key -> metadata the node was registered with
-        # URIs of external data nodes that were updated after registration. Only
-        # these have an active stream: Tiled publishes an update on the node's own
-        # stream, but a registration on the stream of the parent.
-        self._updated_sres_uris: set[str] = set()
+        # External data by `full_data_key` (desc_name + data_key), and the
+        # `full_data_key` of each StreamResource by its uid.
+        self._external_nodes: dict[str, _ExternalNode] = {}
+        self._full_data_keys: dict[str, str] = {}
         self._internal_data_cache: dict[str, list[dict[str, Any]]] = defaultdict(list)
         # sres_uid : (concatenated) StreamDatum
         self._external_data_cache: dict[str, StreamDatum] = {}
@@ -1024,19 +1024,10 @@ class _RunWriter(DocumentRouter):
             with attempt:
                 df_client.append_partition(0, table)
 
-    def _update_consolidator(self, doc: StreamDatum):
-        """Register the external data from StreamDatum in the Consolidator"""
-
-        sres_uid, desc_uid = doc["stream_resource"], doc["descriptor"]
-        sres_node, consolidator = self.get_sres_node(sres_uid, desc_uid)
-        patch = consolidator.consume_stream_datum(doc)
-        return sres_node, consolidator, patch
-
     def _update_data_source_for_node(
         self, node: BaseClient, data_source: DataSource, patch: Patch | None = None
     ):
         """Update DataSource of the node in Tiled corresponding to the StreamResource"""
-        self._updated_sres_uris.add(node.uri)
         with self._traced(
             "btp.data_source.update",
             data_key=node.item["id"],
@@ -1076,9 +1067,11 @@ class _RunWriter(DocumentRouter):
     def _write_external_data(self, doc: StreamDatum):
         """Register (or update) the external data from StreamDatum in Tiled"""
 
-        sres_node, consolidator, patch = self._update_consolidator(doc)
-        self._update_data_source_for_node(
-            sres_node, consolidator.get_data_source(), patch
+        external = self._get_external_node(doc["stream_resource"], doc["descriptor"])
+        if external.node is None:
+            self._register_external_node(external)
+        self._update_external_node(
+            external, external.consolidator.consume_stream_datum(doc)
         )
 
     def start(self, doc: RunStart):
@@ -1137,9 +1130,10 @@ class _RunWriter(DocumentRouter):
                 self._internal_arrays.values(),
                 self._internal_tables.values(),
                 (
-                    node
-                    for node in self._sres_nodes.values()
-                    if self._validate or node.uri in self._updated_sres_uris
+                    external.node
+                    for external in self._external_nodes.values()
+                    if external.node is not None
+                    and (self._validate or external.updated)
                 ),
             ),
             self._desc_nodes.values(),
@@ -1212,43 +1206,40 @@ class _RunWriter(DocumentRouter):
         patches: dict[str, list[Patch]] = defaultdict(list)  # by full_data_key
         for stream_datum_doc in self._external_data_cache.values():
             sres_uid = stream_datum_doc["stream_resource"]
-            if self._streaming:
-                _, _, patch = self._update_consolidator(stream_datum_doc)
-            else:
-                # Not streaming: only update the Consolidator here. A node that is
-                # not registered yet is registered below, once, with its complete data.
-                consolidator = self._get_consolidator(
-                    sres_uid, stream_datum_doc["descriptor"]
-                )
-                patch = consolidator.consume_stream_datum(stream_datum_doc)
-            patches[self._full_data_keys[sres_uid]].append(patch)
+            external = self._get_external_node(sres_uid, stream_datum_doc["descriptor"])
+            if self._streaming and external.node is None:
+                # Register the node empty, so that its data arrives as an update.
+                self._register_external_node(external)
+            patches[self._full_data_keys[sres_uid]].append(
+                external.consolidator.consume_stream_datum(stream_datum_doc)
+            )
 
         def write_data_source(full_data_key: str) -> None:
-            if full_data_key not in self._sres_nodes:
-                self._register_sres_node(full_data_key)
+            external = self._external_nodes[full_data_key]
+            if external.node is None:
+                # Not streaming: register the node once, with its complete data.
+                self._register_external_node(external)
             else:
-                self._update_data_source_for_node(
-                    self._sres_nodes[full_data_key],
-                    self._consolidators[full_data_key].get_data_source(),
-                    patch=Patch.combine_patches(patches[full_data_key]),
+                self._update_external_node(
+                    external, Patch.combine_patches(patches[full_data_key])
                 )
 
         self._map(write_data_source, patches)
 
         # Update the metadata of a node only if its consolidator's metadata
         # (e.g. `frame_per_point`) changed since the node was registered.
-        def update_metadata(full_data_key: str) -> None:
-            self._sres_nodes[full_data_key].update_metadata(
-                metadata=self._consolidators[full_data_key].metadata,
-                drop_revision=True,
+        def update_metadata(external: _ExternalNode) -> None:
+            cast("BaseClient", external.node).update_metadata(
+                metadata=external.consolidator.metadata, drop_revision=True
             )
 
         self._map(
             update_metadata,
             [
-                full_data_key
-                for full_data_key, metadata in self._sres_metadata.items()
-                if self._consolidators[full_data_key].metadata != metadata
+                external
+                for external in self._external_nodes.values()
+                if external.node is not None
+                and external.consolidator.metadata != external.metadata
             ],
         )
 
@@ -1345,23 +1336,19 @@ class _RunWriter(DocumentRouter):
     def stream_resource(self, doc: StreamResource):
         self._stream_resource_cache[doc["uid"]] = doc
 
-    def _get_consolidator(
+    def _get_external_node(
         self, sres_uid: str, desc_uid: str | None = None
-    ) -> ConsolidatorBase:
-        """Get the Consolidator for the data_key of a StreamResource
+    ) -> _ExternalNode:
+        """Get the external data for the data_key of a StreamResource
 
-        If none exists for this StreamResource, create one from the cached
-        StreamResource document. If the data_key already has a Consolidator (from
-        an earlier StreamResource), reuse it; the new data is appended to it. This
-        makes no request to Tiled.
-
-        The consolidators are referenced by both:
-        - sres_uid: the uid of the StreamResource document
-        - desc_name + data_key: the name of the descriptor (stream) and the data_key
+        If the StreamResource is new, create a Consolidator from its cached
+        document. If its data_key already has a Consolidator (from an earlier
+        StreamResource), reuse it; the new data is appended to it. This makes no
+        request to Tiled: the node is registered separately.
         """
 
-        if sres_uid in self._consolidators:
-            return self._consolidators[sres_uid]
+        if sres_uid in self._full_data_keys:
+            return self._external_nodes[self._full_data_keys[sres_uid]]
 
         if sres_uid not in self._stream_resource_cache:
             raise RuntimeError(
@@ -1375,72 +1362,51 @@ class _RunWriter(DocumentRouter):
         # Define `full_data_key` as desc_name + _ + data_key to ensure uniqueness across streams
         sres_doc = self._stream_resource_cache[sres_uid]
         desc_node = self._desc_nodes[desc_uid]
-        full_data_key = (
-            f"{desc_node.item['id']}_{sres_doc['data_key']}"  # desc_name + data_key
-        )
+        full_data_key = f"{desc_node.item['id']}_{sres_doc['data_key']}"
 
-        # Check if there already exists a Consolidator for this data_key
-        if full_data_key in self._consolidators:
-            consolidator = self._consolidators[full_data_key]
-            consolidator.update_from_stream_resource(sres_doc)
+        if full_data_key in self._external_nodes:
+            external = self._external_nodes[full_data_key]
+            external.consolidator.update_from_stream_resource(sres_doc)
         else:
-            consolidator = consolidator_factory(sres_doc, desc_node.metadata)
-            self._sres_desc_nodes[full_data_key] = desc_node
-
-        self._consolidators[sres_uid] = self._consolidators[full_data_key] = (
-            consolidator
-        )
+            external = self._external_nodes[full_data_key] = _ExternalNode(
+                consolidator_factory(sres_doc, desc_node.metadata), desc_node
+            )
         self._full_data_keys[sres_uid] = full_data_key
 
-        return consolidator
+        return external
 
-    def _register_sres_node(self, full_data_key: str) -> BaseClient:
-        """Register the external data node of a data_key in Tiled
+    def _register_external_node(self, external: _ExternalNode) -> None:
+        """Register an external data node in Tiled
 
         The node is created with the current data source and metadata of its
         Consolidator.
         """
-        consolidator = self._consolidators[full_data_key]
-        desc_node = self._sres_desc_nodes[full_data_key]
+        consolidator = external.consolidator
         data_source = consolidator.get_data_source()
-        metadata = copy.deepcopy(consolidator.metadata)
+        external.metadata = copy.deepcopy(consolidator.metadata)
         with self._traced(
             "btp.data_source.register",
-            stream=desc_node.item["id"],
+            stream=external.desc_node.item["id"],
             data_key=consolidator.data_key,
             mimetype=data_source.mimetype,
         ):
-            sres_node = desc_node.new(
+            external.node = external.desc_node.new(
                 key=consolidator.data_key,
                 structure_family=data_source.structure_family,
                 data_sources=[data_source],
-                metadata=metadata,
+                metadata=external.metadata,
                 specs=[],
                 access_tags=self.access_tags,
             )
-        self._sres_nodes[full_data_key] = sres_node
-        self._sres_metadata[full_data_key] = metadata
-        return sres_node
 
-    def get_sres_node(
-        self, sres_uid: str, desc_uid: str | None = None
-    ) -> tuple[BaseClient, ConsolidatorBase]:
-        """Get the Tiled node and the associate Consolidator corresponding to the data_key in StreamResource
-
-        If the node does not exist, register it from a cached StreamResource document. Keep a reference to the
-        node and the corresponding Consolidator object. If the node already exists, return the existing one.
-
-        Nodes are referenced by desc_name + data_key (the name of the stream and the
-        data_key). Consolidators are referenced by the same key, and also by the uid
-        of each of their StreamResource documents.
-        """
-
-        consolidator = self._get_consolidator(sres_uid, desc_uid)
-        full_data_key = self._full_data_keys[sres_uid]
-        if full_data_key not in self._sres_nodes:
-            self._register_sres_node(full_data_key)
-
-        return self._sres_nodes[full_data_key], consolidator
+    def _update_external_node(self, external: _ExternalNode, patch: Patch) -> None:
+        """Update the data source of a registered external data node in Tiled"""
+        external.updated = True
+        self._update_data_source_for_node(
+            cast("BaseClient", external.node),
+            external.consolidator.get_data_source(),
+            patch,
+        )
 
     def stream_datum(self, doc: StreamDatum):
         if self._batch_size <= 1:
