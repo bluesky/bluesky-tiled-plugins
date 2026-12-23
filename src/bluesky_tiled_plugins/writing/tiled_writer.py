@@ -764,7 +764,7 @@ class _RunWriter(DocumentRouter):
         self._stream_resource_cache: dict[str, StreamResource] = {}
         # External data by `full_data_key` (desc_name + data_key), and the
         # `full_data_key` of each StreamResource by its uid.
-        self._external: dict[str, _ExternalData] = {}
+        self._external_data: dict[str, _ExternalData] = {}
         self._full_data_keys: dict[str, str] = {}
         self._internal_data_cache: dict[str, list[dict[str, Any]]] = defaultdict(list)
         # sres_uid : (concatenated) StreamDatum
@@ -1072,10 +1072,12 @@ class _RunWriter(DocumentRouter):
     def _write_external_data(self, doc: StreamDatum):
         """Register (or update) the external data from StreamDatum in Tiled"""
 
-        external = self._get_external(doc["stream_resource"], doc["descriptor"])
+        external = self._get_external_data(doc["stream_resource"], doc["descriptor"])
         if external.client is None:
-            self._register_external(external)
-        self._update_external(external, external.consolidator.consume_stream_datum(doc))
+            self._register_external_data(external)
+        self._update_external_data(
+            external, external.consolidator.consume_stream_datum(doc)
+        )
 
     def start(self, doc: RunStart):
         self._span = tracer.start_span(
@@ -1143,7 +1145,7 @@ class _RunWriter(DocumentRouter):
                 self._internal_tables.values(),
                 (
                     external.client
-                    for external in self._external.values()
+                    for external in self._external_data.values()
                     if external.client is not None
                     and (self._validate or external.updated)
                 ),
@@ -1196,21 +1198,21 @@ class _RunWriter(DocumentRouter):
         patches: dict[str, list[Patch]] = defaultdict(list)  # by full_data_key
         for stream_datum_doc in self._external_data_cache.values():
             sres_uid = stream_datum_doc["stream_resource"]
-            external = self._get_external(sres_uid, stream_datum_doc["descriptor"])
+            external = self._get_external_data(sres_uid, stream_datum_doc["descriptor"])
             if self._streaming and external.client is None:
                 # Register the node empty, so that its data arrives as an update.
-                self._register_external(external)
+                self._register_external_data(external)
             patches[self._full_data_keys[sres_uid]].append(
                 external.consolidator.consume_stream_datum(stream_datum_doc)
             )
 
         def write_data_source(full_data_key: str) -> None:
-            external = self._external[full_data_key]
+            external = self._external_data[full_data_key]
             if external.client is None:
                 # Not streaming: register the node once, with its complete data.
-                self._register_external(external)
+                self._register_external_data(external)
             else:
-                self._update_external(
+                self._update_external_data(
                     external, Patch.combine_patches(patches[full_data_key])
                 )
 
@@ -1227,7 +1229,7 @@ class _RunWriter(DocumentRouter):
             update_metadata,
             [
                 external
-                for external in self._external.values()
+                for external in self._external_data.values()
                 if external.client is not None
                 and external.consolidator.metadata != external.metadata
             ],
@@ -1326,7 +1328,7 @@ class _RunWriter(DocumentRouter):
     def stream_resource(self, doc: StreamResource):
         self._stream_resource_cache[doc["uid"]] = doc
 
-    def _get_external(
+    def _get_external_data(
         self, sres_uid: str, desc_uid: str | None = None
     ) -> _ExternalData:
         """Get the external data for the data_key of a StreamResource
@@ -1338,7 +1340,7 @@ class _RunWriter(DocumentRouter):
         """
 
         if sres_uid in self._full_data_keys:
-            return self._external[self._full_data_keys[sres_uid]]
+            return self._external_data[self._full_data_keys[sres_uid]]
 
         if sres_uid not in self._stream_resource_cache:
             raise RuntimeError(
@@ -1354,18 +1356,18 @@ class _RunWriter(DocumentRouter):
         desc_node = self._desc_nodes[desc_uid]
         full_data_key = f"{desc_node.item['id']}_{sres_doc['data_key']}"
 
-        if full_data_key in self._external:
-            external = self._external[full_data_key]
+        if full_data_key in self._external_data:
+            external = self._external_data[full_data_key]
             external.consolidator.update_from_stream_resource(sres_doc)
         else:
-            external = self._external[full_data_key] = _ExternalData(
+            external = self._external_data[full_data_key] = _ExternalData(
                 consolidator_factory(sres_doc, desc_node.metadata), desc_node
             )
         self._full_data_keys[sres_uid] = full_data_key
 
         return external
 
-    def _register_external(self, external: _ExternalData) -> None:
+    def _register_external_data(self, external: _ExternalData) -> None:
         with self._traced(
             "btp.data_source.register",
             stream=external.parent.item["id"],
@@ -1374,7 +1376,7 @@ class _RunWriter(DocumentRouter):
         ):
             external.register(self.access_tags)
 
-    def _update_external(self, external: _ExternalData, patch: Patch) -> None:
+    def _update_external_data(self, external: _ExternalData, patch: Patch) -> None:
         with self._traced(
             "btp.data_source.update",
             data_key=external.consolidator.data_key,
