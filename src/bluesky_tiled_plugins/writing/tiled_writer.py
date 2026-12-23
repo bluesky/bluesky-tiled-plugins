@@ -38,7 +38,6 @@ from event_model.documents import (
 )
 from event_model.documents.event_descriptor import DataKey
 from event_model.documents.stream_datum import StreamRange
-import tiled
 from tiled.client import from_profile, from_uri
 from tiled.client.array import ArrayClient
 from tiled.client.base import BaseClient
@@ -72,13 +71,6 @@ MAX_ARRAY_SIZE = 16
 
 # Maximum number of columns in a single table; larger tables will be split into multiple tables
 MAX_TABLE_COLUMNS = 1024
-
-# The first Tiled version that can close the streams of a node and all its
-# descendants in one request. Older servers ignore the `recursive` parameter and
-# close only that node. This must be a release version, not a ".dev" one: any
-# build made after the 0.2.25 release reports "0.2.26.dev...", with or without
-# this feature.
-RECURSIVE_STREAM_CLOSE_VERSION = Version("0.2.26")
 
 # Disallow using reserved words as data_keys identifiers
 # Related: https://github.com/bluesky/event-model/pull/223
@@ -664,15 +656,16 @@ class RunNormalizer(DocumentRouter):
 
 @dataclass
 class _ExternalNode:
-    """The external data of one data_key of a stream, and its node in Tiled"""
+    """The external data of one data_key of a Bluesky event stream, and its node in Tiled"""
 
     consolidator: ConsolidatorBase
-    desc_node: Container  # the stream node that contains the node
-    node: BaseClient | None = None  # None until the node is registered in Tiled
+    desc_node: Container  # the node of the event stream, which contains this node
+    client: BaseClient | None = None  # None until the node is registered in Tiled
     metadata: dict[str, Any] | None = None  # metadata the node was registered with
-    # True once the data source was updated after registration. Only then does the
-    # node have an active stream: Tiled publishes an update on the node's own
-    # stream, but a registration on the stream of the parent.
+    # True once the data source was updated after registration. Tiled sends such
+    # an update to the websocket subscribers of this node, so the node then has a
+    # live stream that must be closed. A registration is sent to the subscribers
+    # of the parent instead.
     updated: bool = False
 
 
@@ -770,7 +763,7 @@ class _RunWriter(DocumentRouter):
         finally:
             self._in_traced_operation = False
 
-    def _map(self, func: Callable[[Any], Any], items: Iterable[Any]) -> list[Any]:
+    def _for_each(self, func: Callable[[Any], Any], items: Iterable[Any]) -> list[Any]:
         """Call `func` on each item and return the results in the same order.
 
         If `max_workers` > 1, the calls run concurrently in threads. Each call runs
@@ -1067,12 +1060,10 @@ class _RunWriter(DocumentRouter):
     def _write_external_data(self, doc: StreamDatum):
         """Register (or update) the external data from StreamDatum in Tiled"""
 
-        external = self._get_external_node(doc["stream_resource"], doc["descriptor"])
-        if external.node is None:
-            self._register_external_node(external)
-        self._update_external_node(
-            external, external.consolidator.consume_stream_datum(doc)
-        )
+        node = self._get_external_node(doc["stream_resource"], doc["descriptor"])
+        if node.client is None:
+            self._register_external_node(node)
+        self._update_external_node(node, node.consolidator.consume_stream_datum(doc))
 
     def start(self, doc: RunStart):
         self._span = tracer.start_span(
@@ -1118,26 +1109,33 @@ class _RunWriter(DocumentRouter):
             self._do_close_stream_tree()
 
     def _do_close_stream_tree(self) -> None:
-        if self._close_all_streams_at_once():
+        # "Closing" here ends the live (websocket) stream of a node, which tells its
+        # subscribers that no more updates will come. It is unrelated to Bluesky
+        # event streams, which are container nodes in the run.
+        try:
+            # Close the run and all its descendants in one request.
+            cast("Container", self.root_node).close_stream(recursive=True)
             return
-        # Close the streams one by one: data nodes first, then the stream
-        # containers, then the run. Skip external data nodes that were never
-        # updated after registration (see `streaming`): they have no active stream,
-        # and closing them would only create one. If validation is on, close them
-        # all, because validation may have updated any of them.
+        except NotImplementedError:
+            # An older server ignores `recursive` and has closed only the run.
+            # Close the other nodes one by one.
+            pass
+        # Data nodes first, then the event stream nodes. Skip external data nodes
+        # that were never updated after registration (see `streaming`): nothing was
+        # sent to their subscribers, and closing them would only start a live
+        # stream. If validation is on, close them all, because validation may have
+        # updated any of them.
         levels: tuple[Iterable[BaseClient], ...] = (
             itertools.chain(
                 self._internal_arrays.values(),
                 self._internal_tables.values(),
                 (
-                    external.node
-                    for external in self._external_nodes.values()
-                    if external.node is not None
-                    and (self._validate or external.updated)
+                    node.client
+                    for node in self._external_nodes.values()
+                    if node.client is not None and (self._validate or node.updated)
                 ),
             ),
             self._desc_nodes.values(),
-            (self.root_node,),
         )
 
         def close(node: BaseClient) -> Exception | None:
@@ -1152,34 +1150,13 @@ class _RunWriter(DocumentRouter):
             error
             for level in levels
             # Deduplicate: the same node can appear under several keys.
-            for error in self._map(close, {node.uri: node for node in level}.values())
+            for error in self._for_each(
+                close, {node.uri: node for node in level}.values()
+            )
             if error is not None
         ]
         if errors:
             raise errors[0]
-
-    def _close_all_streams_at_once(self) -> bool:
-        """Close the streams of the run and all its descendants in one request.
-
-        Returns True on success. Returns False if the Tiled client or server is too
-        old; the caller then closes the streams one by one. In that case nothing has
-        been closed, except by a server that reports a new enough version but still
-        ignores `recursive`: it has closed the run's stream, which will be closed
-        again.
-        """
-        node = cast("Container", self.root_node)
-        server_version = Version(node.context.server_info.library_version)
-        # Both the server and the installed Tiled client must support it.
-        if (
-            min(server_version, Version(tiled.__version__))
-            < RECURSIVE_STREAM_CLOSE_VERSION
-        ):
-            return False
-        try:
-            node.close_stream(recursive=True)
-        except NotImplementedError:
-            return False
-        return True
 
     def stop(self, doc: RunStop):
         if self.root_node is None:
@@ -1206,40 +1183,40 @@ class _RunWriter(DocumentRouter):
         patches: dict[str, list[Patch]] = defaultdict(list)  # by full_data_key
         for stream_datum_doc in self._external_data_cache.values():
             sres_uid = stream_datum_doc["stream_resource"]
-            external = self._get_external_node(sres_uid, stream_datum_doc["descriptor"])
-            if self._streaming and external.node is None:
+            node = self._get_external_node(sres_uid, stream_datum_doc["descriptor"])
+            if self._streaming and node.client is None:
                 # Register the node empty, so that its data arrives as an update.
-                self._register_external_node(external)
+                self._register_external_node(node)
             patches[self._full_data_keys[sres_uid]].append(
-                external.consolidator.consume_stream_datum(stream_datum_doc)
+                node.consolidator.consume_stream_datum(stream_datum_doc)
             )
 
         def write_data_source(full_data_key: str) -> None:
-            external = self._external_nodes[full_data_key]
-            if external.node is None:
+            node = self._external_nodes[full_data_key]
+            if node.client is None:
                 # Not streaming: register the node once, with its complete data.
-                self._register_external_node(external)
+                self._register_external_node(node)
             else:
                 self._update_external_node(
-                    external, Patch.combine_patches(patches[full_data_key])
+                    node, Patch.combine_patches(patches[full_data_key])
                 )
 
-        self._map(write_data_source, patches)
+        self._for_each(write_data_source, patches)
 
         # Update the metadata of a node only if its consolidator's metadata
         # (e.g. `frame_per_point`) changed since the node was registered.
-        def update_metadata(external: _ExternalNode) -> None:
-            cast("BaseClient", external.node).update_metadata(
-                metadata=external.consolidator.metadata, drop_revision=True
+        def update_metadata(node: _ExternalNode) -> None:
+            cast("BaseClient", node.client).update_metadata(
+                metadata=node.consolidator.metadata, drop_revision=True
             )
 
-        self._map(
+        self._for_each(
             update_metadata,
             [
-                external
-                for external in self._external_nodes.values()
-                if external.node is not None
-                and external.consolidator.metadata != external.metadata
+                node
+                for node in self._external_nodes.values()
+                if node.client is not None
+                and node.consolidator.metadata != node.metadata
             ],
         )
 
@@ -1365,47 +1342,45 @@ class _RunWriter(DocumentRouter):
         full_data_key = f"{desc_node.item['id']}_{sres_doc['data_key']}"
 
         if full_data_key in self._external_nodes:
-            external = self._external_nodes[full_data_key]
-            external.consolidator.update_from_stream_resource(sres_doc)
+            node = self._external_nodes[full_data_key]
+            node.consolidator.update_from_stream_resource(sres_doc)
         else:
-            external = self._external_nodes[full_data_key] = _ExternalNode(
+            node = self._external_nodes[full_data_key] = _ExternalNode(
                 consolidator_factory(sres_doc, desc_node.metadata), desc_node
             )
         self._full_data_keys[sres_uid] = full_data_key
 
-        return external
+        return node
 
-    def _register_external_node(self, external: _ExternalNode) -> None:
+    def _register_external_node(self, node: _ExternalNode) -> None:
         """Register an external data node in Tiled
 
         The node is created with the current data source and metadata of its
         Consolidator.
         """
-        consolidator = external.consolidator
+        consolidator = node.consolidator
         data_source = consolidator.get_data_source()
-        external.metadata = copy.deepcopy(consolidator.metadata)
+        node.metadata = copy.deepcopy(consolidator.metadata)
         with self._traced(
             "btp.data_source.register",
-            stream=external.desc_node.item["id"],
+            stream=node.desc_node.item["id"],
             data_key=consolidator.data_key,
             mimetype=data_source.mimetype,
         ):
-            external.node = external.desc_node.new(
+            node.client = node.desc_node.new(
                 key=consolidator.data_key,
                 structure_family=data_source.structure_family,
                 data_sources=[data_source],
-                metadata=external.metadata,
+                metadata=node.metadata,
                 specs=[],
                 access_tags=self.access_tags,
             )
 
-    def _update_external_node(self, external: _ExternalNode, patch: Patch) -> None:
+    def _update_external_node(self, node: _ExternalNode, patch: Patch) -> None:
         """Update the data source of a registered external data node in Tiled"""
-        external.updated = True
+        node.updated = True
         self._update_data_source_for_node(
-            cast("BaseClient", external.node),
-            external.consolidator.get_data_source(),
-            patch,
+            cast("BaseClient", node.client), node.consolidator.get_data_source(), patch
         )
 
     def stream_datum(self, doc: StreamDatum):
@@ -1497,18 +1472,19 @@ class TiledWriter:
             migrating existing data. An external data node that is first written at the end of the run
             (see `batch_size`) is then registered once, with its complete data, instead of being
             registered empty and updated later. Subscribers are notified of the new node but not of
-            its data, which is why this is not the default. The stream of such a node is not closed
-            at the end of the run, because it never had an active stream.
+            its data, which is why this is not the default. On a Tiled server that cannot close all
+            nodes of a run in one request, clients subscribed to such a node are also not told when
+            the run ends.
         max_workers : int
             Number of threads used to write external data nodes at the end of a run (default 1:
             sequentially). Documents are always processed one at a time, in order. Only the requests
             triggered by the Stop document for different nodes are sent concurrently, and all of them
-            complete before the Stop document is recorded and the streams are closed. With more than
-            one worker, the nodes of a stream may be created (and listed by Tiled) in a different
-            order than its data_keys. Do not use more than one worker with a server that uses an
-            in-memory SQLite catalog (as in tests and demos): its requests share one database
-            connection, and concurrent writes can be silently lost. PostgreSQL and file-based SQLite
-            catalogs are safe.
+            complete before the Stop document is recorded and subscribers are told that the run has
+            ended. With more than one worker, the nodes of an event stream may be created (and listed
+            by Tiled) in a different order than its data_keys. Do not use more than one worker with a
+            server that uses an in-memory SQLite catalog (as in tests and demos): its requests share
+            one database connection, and concurrent writes can be silently lost. PostgreSQL and
+            file-based SQLite catalogs are safe.
         """
 
         self.client = client.include_data_sources()

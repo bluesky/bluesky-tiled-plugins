@@ -427,8 +427,8 @@ def streaming_client(tmp_path):
 def test_validate_remote_closes_the_stream_it_updates(
     streaming_client, external_assets_folder
 ):
-    """When validation fixes a data source, the server publishes the update on the
-    node's stream and then closes that stream."""
+    """When validation fixes a data source, the server sends the update to the
+    node's subscribers and then closes the node's live stream."""
     client = streaming_client
     uid = _write_invalid_run(client, external_assets_folder)
     updates, closed = queue.Queue(), queue.Queue()
@@ -439,7 +439,7 @@ def test_validate_remote_closes_the_stream_it_updates(
     def on_closed(subscription):
         closed.put(subscription)
 
-    # The writer already closed the run's streams; subscribe to what follows.
+    # The writer already closed every node of the run; subscribe to what follows.
     subscription = client[uid]["primary"].base["det-key2"].subscribe()
     subscription.new_data.add_callback(on_update)
     subscription.stream_closed.add_callback(on_closed)

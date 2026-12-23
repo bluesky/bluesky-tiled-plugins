@@ -30,6 +30,7 @@ from event_model.documents.stream_resource import StreamResource
 import tiled.catalog
 import tiled.client
 from tiled.client import record_history
+from tiled.client.base import BaseClient
 from tiled.server.app import build_app
 from tiled.client.utils import ClientError
 from tiled.structures.core import Spec
@@ -1085,45 +1086,48 @@ def test_node_registered_during_the_run_is_updated_at_its_end(
     _assert_same_data(run, expected)
 
 
-@pytest.mark.parametrize("max_workers", [1, 4])
-def test_streams_closed_in_one_request(
-    concurrent_client, external_assets_folder, max_workers, monkeypatch
-):
-    """Streams are closed in one request, or one by one on an older server:
-    data nodes first, then the stream containers, then the run"""
-    from packaging.version import Version
+@pytest.fixture
+def older_server(monkeypatch):
+    "Make the server behave like one that ignores `recursive` in close_stream."
+    close_stream = BaseClient.close_stream
 
-    from bluesky_tiled_plugins.writing import tiled_writer
+    def close_only_this_node(self, recursive=False):
+        close_stream(self)
+        if recursive:
+            raise NotImplementedError
 
-    client = concurrent_client
-    server_version = Version(client.context.server_info.library_version)
-    if server_version >= tiled_writer.RECURSIVE_STREAM_CLOSE_VERSION:
-        run, requests = _write_sample_run(
-            client, external_assets_folder, "external_assets", max_workers=max_workers
-        )
-        (close,) = _requests_to(requests, "DELETE", "stream/close")
-        assert close.url.path == urlparse(run.uri).path.replace(
-            "/metadata/", "/stream/close/", 1
-        )
-        assert close.url.params["recursive"] == "true"
+    monkeypatch.setattr(BaseClient, "close_stream", close_only_this_node)
 
-    monkeypatch.setattr(tiled_writer, "RECURSIVE_STREAM_CLOSE_VERSION", Version("9999"))
+
+def test_streams_closed_in_one_request(concurrent_client, external_assets_folder):
     run, requests = _write_sample_run(
-        client, external_assets_folder, "external_assets", max_workers=max_workers
+        concurrent_client, external_assets_folder, "external_assets"
     )
-    closes = _requests_to(requests, "DELETE", "stream/close")
-    assert not any("recursive" in req.url.params for req in closes)
-    closed = [req.url.path.split(run.item["id"], 1)[1].strip("/") for req in closes]
-    data_nodes = {
-        f"{stream_name}/{key}"
-        for stream_name, stream in run.items()
-        for key in stream.base
-    }
-    num_nodes = len(data_nodes)
-    assert len(closed) == num_nodes + len(run) + 1
-    assert set(closed[:num_nodes]) == data_nodes
-    assert set(closed[num_nodes:-1]) == set(run)
-    assert closed[-1] == ""
+    (close,) = _requests_to(requests, "DELETE", "stream/close")
+    assert close.url.path == urlparse(run.uri).path.replace(
+        "/metadata/", "/stream/close/", 1
+    )
+    assert close.url.params["recursive"] == "true"
+
+
+@pytest.mark.parametrize("max_workers", [1, 4])
+def test_streams_closed_one_by_one_on_older_server(
+    concurrent_client, external_assets_folder, max_workers, older_server
+):
+    """An older server closes only the run. The writer then closes the data
+    nodes, and after them the event stream nodes."""
+    run, requests = _write_sample_run(
+        concurrent_client,
+        external_assets_folder,
+        "external_assets",
+        max_workers=max_workers,
+    )
+    closed = _closed_one_by_one(run, requests)
+    data_nodes, _ = _data_nodes(run)
+    assert closed[0] == ""
+    assert set(closed[1 : 1 + len(data_nodes)]) == data_nodes
+    assert set(closed[1 + len(data_nodes) :]) == set(run)
+    assert len(closed) == 1 + len(data_nodes) + len(run)
 
 
 def _closed_one_by_one(run, requests):
@@ -1150,15 +1154,10 @@ def _data_nodes(run):
 )
 @pytest.mark.parametrize("max_workers", [1, 4])
 def test_stream_not_closed_for_node_without_one(
-    concurrent_client, external_assets_folder, max_workers, monkeypatch
+    concurrent_client, external_assets_folder, max_workers, older_server
 ):
-    """When closing streams one by one, an external data node that was registered
+    """When closing nodes one by one, an external data node that was registered
     with its complete data and never updated is skipped"""
-    from packaging.version import Version
-
-    from bluesky_tiled_plugins.writing import tiled_writer
-
-    monkeypatch.setattr(tiled_writer, "RECURSIVE_STREAM_CLOSE_VERSION", Version("9999"))
     client = concurrent_client
     kwargs = {"streaming": False, "max_workers": max_workers}
 

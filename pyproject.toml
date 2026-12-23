@@ -43,7 +43,7 @@ dependencies = [
   "pandas",
   "pyarrow",
   "pytz",
-  "tiled[minimal-client] >=0.2.22",
+  "tiled[minimal-client] >=0.2.26",
   "tzlocal",
   "xarray",
 ]
@@ -93,7 +93,7 @@ test = [
   "redis-json-dict",
   "suitcase-mongo",
   "tifffile",
-  "tiled[server] >=0.2.22",
+  "tiled[server] >=0.2.26",
 ]
 dev = [{ include-group = "test" }]
 docs = [

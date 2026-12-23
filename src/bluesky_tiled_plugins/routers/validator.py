@@ -208,9 +208,9 @@ async def validate_entry(
         if _notes or (data_source != valid_data_source):
             await node.put_data_source(valid_data_source, patch=None)
             fixed.add(index)
-            # The update is published on the node's stream, which Tiled then keeps
-            # open as if more data were coming. A run is validated after it is
-            # complete, so close the stream right away.
+            # Tiled publishes the update to the node's websocket subscribers and
+            # then keeps that live stream open, as if more data were coming. A run
+            # is validated after it is complete, so close the live stream right away.
             if node.context.streaming_cache:
                 await node.context.streaming_cache.close(node.node.id)
 
