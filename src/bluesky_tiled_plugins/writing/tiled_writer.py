@@ -38,6 +38,7 @@ from event_model.documents import (
 )
 from event_model.documents.event_descriptor import DataKey
 from event_model.documents.stream_datum import StreamRange
+import tiled
 from tiled.client import from_profile, from_uri
 from tiled.client.array import ArrayClient
 from tiled.client.base import BaseClient
@@ -695,7 +696,9 @@ class _RunWriter(DocumentRouter):
         self._desc_nodes: dict[
             str, Container
         ] = {}  # references to the descriptor nodes by their uid's and names
-        self._sres_nodes: dict[str, BaseClient] = {}
+        self._sres_nodes: dict[
+            str, BaseClient
+        ] = {}  # refs to the nodes of external data by desc_name + data_key
         self._internal_tables: dict[
             str, DataFrameClient
         ] = {}  # references to the internal tables by desc_names
@@ -1127,9 +1130,7 @@ class _RunWriter(DocumentRouter):
         # registered with its complete data (see `streaming`) and not updated since
         # has no stream to close: nothing was published on it, and closing it would
         # only start one. Validation may have updated any of them.
-        seen_uris: set[str] = set()
-        levels: list[list[BaseClient]] = []
-        for nodes in (
+        levels: tuple[Iterable[BaseClient], ...] = (
             itertools.chain(
                 self._internal_arrays.values(),
                 self._internal_tables.values(),
@@ -1141,12 +1142,7 @@ class _RunWriter(DocumentRouter):
             ),
             self._desc_nodes.values(),
             (self.root_node,),
-        ):
-            levels.append([])
-            for node in nodes:
-                if node.uri not in seen_uris:
-                    seen_uris.add(node.uri)
-                    levels[-1].append(node)
+        )
 
         def close(node: BaseClient) -> Exception | None:
             try:
@@ -1159,14 +1155,15 @@ class _RunWriter(DocumentRouter):
         errors = [
             error
             for level in levels
-            for error in self._map(close, level)
+            # A node may be kept under more than one name.
+            for error in self._map(close, {node.uri: node for node in level}.values())
             if error is not None
         ]
         if errors:
             raise errors[0]
 
     def _close_all_streams_at_once(self) -> bool:
-        """Close the streams of the run and of all the nodes in it, in one request.
+        """Close the streams of the run and of the nodes in it, in one request.
 
         Returns False if the server cannot do this. Nothing is closed then, unless
         the server reports a version that can and still ignores the request: it has
@@ -1174,20 +1171,17 @@ class _RunWriter(DocumentRouter):
         """
         node = cast("Container", self.root_node)
         server_version = Version(node.context.server_info.library_version)
-        if server_version < RECURSIVE_STREAM_CLOSE_VERSION:
+        # The Tiled client must be able to ask for it as well.
+        if (
+            min(server_version, Version(tiled.__version__))
+            < RECURSIVE_STREAM_CLOSE_VERSION
+        ):
             return False
-        for attempt in retry_context():
-            with attempt:
-                response = handle_error(
-                    node.context.http_client.delete(
-                        node.uri.replace("/metadata/", "/stream/close/", 1),
-                        params={"recursive": True},
-                    )
-                )
-        # A server that ignores `recursive` closes the stream of the run only, and
-        # does not report how many streams it closed.
-        content = response.json() if response.content else None
-        return isinstance(content, dict) and "closed" in content
+        try:
+            node.close_stream(recursive=True)
+        except NotImplementedError:
+            return False
+        return True
 
     def stop(self, doc: RunStop):
         if self.root_node is None:
@@ -1225,22 +1219,17 @@ class _RunWriter(DocumentRouter):
                 patch = consolidator.consume_stream_datum(stream_datum_doc)
             patches[self._full_data_keys[sres_uid]].append(patch)
 
-        def write_data_source(full_data_key: str) -> BaseClient:
-            if (sres_node := self._sres_nodes.get(full_data_key)) is None:
-                return self._register_sres_node(full_data_key)
-            self._update_data_source_for_node(
-                sres_node,
-                self._consolidators[full_data_key].get_data_source(),
-                patch=Patch.combine_patches(patches[full_data_key]),
-            )
-            return sres_node
+        def write_data_source(full_data_key: str) -> None:
+            if full_data_key not in self._sres_nodes:
+                self._register_sres_node(full_data_key)
+            else:
+                self._update_data_source_for_node(
+                    self._sres_nodes[full_data_key],
+                    self._consolidators[full_data_key].get_data_source(),
+                    patch=Patch.combine_patches(patches[full_data_key]),
+                )
 
-        for full_data_key, sres_node in zip(
-            patches, self._map(write_data_source, patches)
-        ):
-            self._sres_nodes[full_data_key] = sres_node
-        for sres_uid, full_data_key in self._full_data_keys.items():
-            self._sres_nodes[sres_uid] = self._sres_nodes[full_data_key]
+        self._map(write_data_source, patches)
 
         # If the metadata on a consolidator (e.g. `frame_per_point`) is no longer what its node
         # was registered with, update the node
@@ -1424,6 +1413,7 @@ class _RunWriter(DocumentRouter):
                 specs=[],
                 access_tags=self.access_tags,
             )
+        self._sres_nodes[full_data_key] = sres_node
         self._sres_metadata[full_data_key] = metadata
         return sres_node
 
@@ -1435,21 +1425,17 @@ class _RunWriter(DocumentRouter):
         If the node does not exist, register it from a cached StreamResource document. Keep a reference to the
         node and the corresponding Consolidator object. If the node already exists, return the existing one.
 
-        The nodes and consolidators are referenced by both:
-        - sres_uid: the uid of the StreamResource document
-        - desc_name + data_key: the name of the descriptor (stream) and the data_key
+        The nodes are referenced by desc_name + data_key: the name of the descriptor
+        (stream) and the data_key. The consolidators are referenced by that and by
+        the uid of each of their StreamResource documents.
         """
 
         consolidator = self._get_consolidator(sres_uid, desc_uid)
-        if sres_uid not in self._sres_nodes:
-            full_data_key = self._full_data_keys[sres_uid]
-            if full_data_key not in self._sres_nodes:
-                self._sres_nodes[full_data_key] = self._register_sres_node(
-                    full_data_key
-                )
-            self._sres_nodes[sres_uid] = self._sres_nodes[full_data_key]
+        full_data_key = self._full_data_keys[sres_uid]
+        if full_data_key not in self._sres_nodes:
+            self._register_sres_node(full_data_key)
 
-        return self._sres_nodes[sres_uid], consolidator
+        return self._sres_nodes[full_data_key], consolidator
 
     def stream_datum(self, doc: StreamDatum):
         if self._batch_size <= 1:
