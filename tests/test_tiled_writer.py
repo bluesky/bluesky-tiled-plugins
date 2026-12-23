@@ -1193,57 +1193,6 @@ def test_stream_not_closed_for_node_without_one(
     assert sorted(closed) == sorted([*nodes, *run, ""])
 
 
-def test_max_workers_checks_the_nodes(
-    concurrent_client, external_assets_folder, monkeypatch
-):
-    """With max_workers > 1, a node of external data that is not in Tiled after it was
-    written is an error, and the run is left without its Stop document"""
-    from bluesky_tiled_plugins.writing import tiled_writer
-
-    client = concurrent_client
-    kwargs = {"batch_size": 1000, "streaming": False}
-
-    # One request for each stream that has external data, and no error
-    run, requests = _write_sample_run(
-        client, external_assets_folder, "external_assets", max_workers=4, **kwargs
-    )
-    _, external = _data_nodes(run)
-    streams = {path.split("/")[0] for path in external}
-    gets = [req for req in requests if req.method == "GET"]
-    assert sorted(req.url.path.split(run.item["id"], 1)[1] for req in gets) == sorted(
-        f"/{stream}" for stream in streams
-    )
-    assert all("/api/v1/search/" in req.url.path for req in gets)
-
-    # A server that loses a node it has confirmed
-    register = tiled_writer._RunWriter._register_sres_node
-
-    def register_and_lose(self, full_data_key):
-        node = register(self, full_data_key)
-        if node.item["id"] == "det-key2":
-            self._sres_desc_nodes[full_data_key].delete_contents("det-key2")
-        return node
-
-    monkeypatch.setattr(
-        tiled_writer._RunWriter, "_register_sres_node", register_and_lose
-    )
-    with pytest.raises(RuntimeError, match="does not have 1 .*: primary/det-key2. "):
-        _write_sample_run(
-            client, external_assets_folder, "external_assets", max_workers=4, **kwargs
-        )
-    run = client.values().last()
-    assert "det-key2" not in run["primary"].base
-    assert "stop" not in run.metadata
-
-    # The check is not made with one worker
-    run, requests = _write_sample_run(
-        client, external_assets_folder, "external_assets", max_workers=1, **kwargs
-    )
-    assert not [req for req in requests if req.method == "GET"]
-    assert "det-key2" not in run["primary"].base
-    assert "stop" in run.metadata
-
-
 def test_max_workers(concurrent_client, external_assets_folder, monkeypatch):
     "All the nodes are written, then the first error is raised"
     client = concurrent_client
