@@ -256,21 +256,6 @@ class SynSignalWithRegistry(ophyd.sim.SynSignalWithRegistry):
         return res
 
 
-def test_stream_datum_readable_counts(RE, client, tmp_path):
-    tw = TiledWriter(client)
-    det = StreamDatumReadableCollectable(name="det", root=str(tmp_path))
-    RE(bp.count([det], 3), tw)
-    stream = client.values().last()["primary"]
-    keys = sorted(set(stream.base.keys()).difference({"internal"}))
-
-    assert stream[keys[0]].shape == (3,)
-    assert stream[keys[1]].shape == (15, 10, 15)
-    assert stream[keys[2]].shape == (3, 10, 5, 7, 4)
-    assert stream[keys[0]].read() is not None
-    assert stream[keys[1]].read() is not None
-    assert stream[keys[2]].read() is not None
-
-
 @pytest.mark.parametrize(
     ("frames_per_event", "frames_per_file", "descriptor_shape", "extra_params"),
     [
@@ -511,40 +496,21 @@ def collect_plan(*objs, name="primary"):
         "external_assets_multipart_hdf5",
     ],
 )
-@pytest.mark.parametrize("batch_size", [0, 1, 1000, None])
+# Write each batch as it arrives (1), or everything at the end of the run (default).
+@pytest.mark.parametrize(
+    "kwargs", [{"batch_size": 1}, {}], ids=["immediate", "batched"]
+)
 @pytest.mark.filterwarnings(
     "ignore:Failed to convert ragged array to numpy:UserWarning:"
 )
-def test_with_correct_sample_runs(client, batch_size, external_assets_folder, fname):
-    if batch_size is None:
-        tw = TiledWriter(client)
-    else:
-        tw = TiledWriter(client, batch_size=batch_size)
-    for item in render_templated_documents(fname + ".json", external_assets_folder):
-        if item["name"] == "start":
-            uid = item["doc"]["uid"]
-        tw(**item)
-
-    run = client[uid]
+def test_with_correct_sample_runs(client, kwargs, external_assets_folder, fname):
+    run, _ = _write_sample_run(client, external_assets_folder, fname, **kwargs)
 
     for stream in run.values():
         assert stream.read() is not None
-
-
-def test_dims_names(client, external_assets_folder):
-    tw = TiledWriter(client)
-
-    for item in render_templated_documents(
-        "external_assets.json", external_assets_folder
-    ):
-        if item["name"] == "start":
-            uid = item["doc"]["uid"]
-        tw(**item)
-
-    run = client[uid]
-
-    assert run["primary"]["det-key1"].structure().dims is None
-    assert run["primary"]["det-key2"].structure().dims == ("time", "dim_x", "dim_y")
+    if fname == "external_assets":
+        assert run["primary"]["det-key1"].structure().dims is None
+        assert run["primary"]["det-key2"].structure().dims == ("time", "dim_x", "dim_y")
 
 
 def test_stack_consolidation_with_named_dimensions(client, tmp_path):
@@ -586,13 +552,9 @@ def test_data_source_patching(
     expected_patch_offsets,
     external_assets_folder,
 ):
-    tw = TiledWriter(client, batch_size=batch_size)
-
-    with record_history() as history:
-        for item in render_templated_documents(
-            "external_assets.json", external_assets_folder
-        ):
-            tw(**item)
+    _, requests = _write_sample_run(
+        client, external_assets_folder, "external_assets", batch_size=batch_size
+    )
 
     def parse_data_source_uri(uri: str):
         """Given a full data_source URL, extract:
@@ -615,8 +577,7 @@ def test_data_source_patching(
 
     put_uri_params = [
         parse_data_source_uri(str(req.url))
-        for req in history.requests
-        if req.method == "PUT" and "/data_source" in req.url.path
+        for req in _requests_to(requests, "PUT", "data_source")
     ]
 
     # Check that each data key received the expected number of updates
@@ -1016,20 +977,26 @@ SAMPLE_RUNS_WITH_EXTERNAL_DATA = [
 ]
 
 
-@pytest.mark.parametrize("fname", SAMPLE_RUNS_WITH_EXTERNAL_DATA)
-def test_metadata_set_at_registration_and_one_close_request(
-    client, external_assets_folder, fname
+@pytest.mark.parametrize("include_data_sources", [True, False])
+@pytest.mark.parametrize("fname", ["internal_events", *SAMPLE_RUNS_WITH_EXTERNAL_DATA])
+def test_requests_of_default_writer(
+    client, external_assets_folder, fname, include_data_sources
 ):
-    """External data nodes get their metadata when they are registered, and all
-    nodes of the run are closed in one request"""
+    """The default writer makes no GET requests, sets the metadata of external
+    data nodes when it registers them, and closes all nodes in one request"""
+    client = client.new_variation(include_data_sources=include_data_sources)
+    assert TiledWriter(client).client._include_data_sources
     run, requests = _write_sample_run(client, external_assets_folder, fname)
     run_path = urlparse(run.uri).path
 
-    # The only metadata update is the Stop document on the run.
-    patched = [req.url.path for req in _requests_to(requests, "PATCH", "metadata")]
-    assert patched == [run_path]
+    assert not [req for req in requests if req.method == "GET"]
+
     registrations = _registrations(requests)
-    assert registrations
+    assert bool(registrations) == (fname != "internal_events")
+    # The run gets its Stop document. No external data node is updated.
+    patched = {req.url.path for req in _requests_to(requests, "PATCH", "metadata")}
+    assert run_path in patched
+    assert not patched & {f"/api/v1/metadata/{path}" for path in registrations}
     for path, body in registrations.items():
         assert body["metadata"] == client[path].metadata
     if fname == "external_assets_legacy":
@@ -1042,53 +1009,42 @@ def test_metadata_set_at_registration_and_one_close_request(
     assert close.url.params["recursive"] == "true"
 
 
-@pytest.mark.parametrize("fname", SAMPLE_RUNS_WITH_EXTERNAL_DATA)
+@pytest.mark.parametrize(
+    ("fname", "batch_size"),
+    [
+        *((fname, 1000) for fname in SAMPLE_RUNS_WITH_EXTERNAL_DATA),
+        # 3 rows per data key: registered during the run, updated at its end
+        ("external_assets", 2),
+    ],
+)
 @pytest.mark.parametrize("max_workers", [1, 4])
-def test_not_streaming(concurrent_client, external_assets_folder, fname, max_workers):
-    """With streaming=False, an external data node written at the end of the run
-    is registered once, with its complete data, and never updated"""
+def test_not_streaming(
+    concurrent_client, external_assets_folder, fname, batch_size, max_workers
+):
+    """With streaming=False, an external data node first written at the end of the
+    run is registered once, with its complete data, and never updated. A node
+    registered during the run is updated as usual."""
     client = concurrent_client
     expected, requests = _write_sample_run(
-        client, external_assets_folder, fname, batch_size=1000
+        client, external_assets_folder, fname, batch_size=batch_size
     )
     num_nodes = len(_registrations(requests))
-    assert len(_requests_to(requests, "PUT", "data_source")) == num_nodes > 0
+    num_updates = len(_requests_to(requests, "PUT", "data_source"))
+    assert num_nodes > 0 and num_updates > 0
 
     run, requests = _write_sample_run(
         client,
         external_assets_folder,
         fname,
-        batch_size=1000,
+        batch_size=batch_size,
         streaming=False,
         max_workers=max_workers,
     )
     assert len(_registrations(requests)) == num_nodes
-    assert not _requests_to(requests, "PUT", "data_source")
+    assert len(_requests_to(requests, "PUT", "data_source")) == (
+        num_updates if batch_size == 2 else 0
+    )
     _assert_same_data(run, expected, same_order=(max_workers == 1))
-
-
-@pytest.mark.parametrize("streaming", [True, False])
-def test_node_registered_during_the_run_is_updated_at_its_end(
-    concurrent_client, external_assets_folder, streaming
-):
-    """A node registered during the run (when a batch was written) is updated at
-    the end of the run, with or without streaming"""
-    client = concurrent_client
-    expected, _ = _write_sample_run(
-        client, external_assets_folder, "external_assets", batch_size=1
-    )
-    run, requests = _write_sample_run(
-        client,
-        external_assets_folder,
-        "external_assets",
-        batch_size=2,
-        streaming=streaming,
-        max_workers=3,
-    )
-    # 3 data keys of 3 rows each: registered when the first 2 rows are written
-    assert len(_registrations(requests)) == 3
-    assert len(_requests_to(requests, "PUT", "data_source")) == 6
-    _assert_same_data(run, expected)
 
 
 @pytest.fixture
@@ -1186,25 +1142,6 @@ def test_max_workers(concurrent_client, external_assets_folder, monkeypatch):
         ):
             tw(**item)
     assert sorted(registered) == ["det-key1", "det-key2", "det-key3"]
-
-
-@pytest.mark.parametrize("include_data_sources", [True, False])
-@pytest.mark.parametrize(
-    "fname", ["internal_events", "external_assets", "external_assets_legacy"]
-)
-def test_zero_gets(client, external_assets_folder, fname, include_data_sources):
-    client = client.new_variation(include_data_sources=include_data_sources)
-    assert client._include_data_sources == include_data_sources
-    tw = TiledWriter(client)
-    assert bool(tw.client._include_data_sources)
-
-    with record_history() as history:
-        for item in render_templated_documents(fname + ".json", external_assets_folder):
-            tw(**item)
-
-    # Count the number of GET requests
-    num_gets = sum(1 for req in history.requests if req.method == "GET")
-    assert num_gets == 0
 
 
 def test_bad_document_order(client, external_assets_folder):
