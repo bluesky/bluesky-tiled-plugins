@@ -1,14 +1,18 @@
 import asyncio
+import queue
 from pathlib import Path
 
 import httpx2
 import numpy as np
 import pytest
+import tiled.catalog
 from examples.render import render_templated_documents
 from tiled.adapters.hdf5 import HDF5ArrayAdapter
+from tiled.client import Context, from_context
 from tiled.client.array import ArrayClient
 from tiled.client.dataframe import DataFrameClient
 from tiled.structures.array import ArrayStructure, BuiltinDtype
+from tiled.server.app import build_app
 from tiled.structures.data_source import Asset, DataSource, Management
 from tiled.utils import ensure_uri
 
@@ -337,6 +341,10 @@ def remote_validation(client):
 @pytest.fixture
 def invalid_run_uid(client, external_assets_folder):
     """A run with a wrong shape declared for the data key `primary/det-key2`."""
+    return _write_invalid_run(client, external_assets_folder)
+
+
+def _write_invalid_run(client, external_assets_folder):
     tw = TiledWriter(client, validate=False)
     for item in render_templated_documents(
         "external_assets.json", external_assets_folder
@@ -397,6 +405,51 @@ def test_validate_remote_stream_and_data_key(
     # a stream can be validated
     assert post(client.create_container().item["id"])[0] == 400
     assert post(client.write_array([1, 2, 3]).item["id"], fix=True)[0] == 400
+
+
+@pytest.fixture
+def streaming_client(tmp_path):
+    """The client of a server that validates remotely and has a streaming cache."""
+    catalog = tiled.catalog.in_memory(
+        writable_storage={
+            "filesystem": str(tmp_path),
+            "sql": f"duckdb:///{tmp_path}/test.db",
+        },
+        readable_storage=[str(tmp_path.parent)],
+        cache_config={"uri": "memory://", "data_ttl": 60, "seq_ttl": 60},
+    )
+    app = build_app(catalog, include_routers=[validator_router_module.router])
+    with Context.from_app(app) as context:
+        yield from_context(context)
+
+
+@pytest.mark.filterwarnings("ignore:Structure validation:UserWarning")
+def test_validate_remote_closes_the_stream_it_updates(
+    streaming_client, external_assets_folder
+):
+    """The server publishes the data source that validation has fixed on the stream of
+    its node, and then closes that stream."""
+    client = streaming_client
+    uid = _write_invalid_run(client, external_assets_folder)
+    updates, closed = queue.Queue(), queue.Queue()
+
+    def on_update(update):
+        updates.put(update)
+
+    def on_closed(subscription):
+        closed.put(subscription)
+
+    # The writer has closed the streams of the run: follow what comes after that
+    subscription = client[uid]["primary"].base["det-key2"].subscribe()
+    subscription.new_data.add_callback(on_update)
+    subscription.stream_closed.add_callback(on_closed)
+    subscription.start_in_thread()
+    try:
+        assert client[uid].validate()
+        assert updates.get(timeout=5).shape == (3, 13, 17)
+        assert closed.get(timeout=5) is subscription
+    finally:
+        subscription.disconnect()
 
 
 @pytest.mark.filterwarnings("ignore:Structure validation:UserWarning")

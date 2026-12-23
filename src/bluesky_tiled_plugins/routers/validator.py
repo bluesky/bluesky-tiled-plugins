@@ -208,6 +208,11 @@ async def validate_entry(
         if _notes or (data_source != valid_data_source):
             await node.put_data_source(valid_data_source, patch=None)
             fixed.add(index)
+            # Tiled publishes the update on the stream of the node, and then keeps that
+            # stream for as long as one that is still being written. A run is validated
+            # when it is complete, so nothing else follows the update: close the stream.
+            if node.context.streaming_cache:
+                await node.context.streaming_cache.close(node.node.id)
 
     if read:
         for index, (stream_name, dkey_name, node) in enumerate(nodes):
