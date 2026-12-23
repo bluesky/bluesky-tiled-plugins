@@ -55,7 +55,6 @@ from ._dispatcher import Dispatcher
 from ._json_writer import JSONLinesWriter, JSONDictWriter
 from .consolidators import (
     ConsolidatorBase,
-    DataSource,
     Patch,
     consolidator_factory,
 )
@@ -668,6 +667,55 @@ class _ExternalNode:
     # of the parent instead.
     updated: bool = False
 
+    def register(self, access_tags: list[str] | None) -> None:
+        """Register the node in Tiled
+
+        The node is created with the current data source and metadata of its
+        Consolidator.
+        """
+        data_source = self.consolidator.get_data_source()
+        self.metadata = copy.deepcopy(self.consolidator.metadata)
+        self.client = self.parent.new(
+            key=self.consolidator.data_key,
+            structure_family=data_source.structure_family,
+            data_sources=[data_source],
+            metadata=self.metadata,
+            specs=[],
+            access_tags=access_tags,
+        )
+
+    def update(self, patch: Patch) -> None:
+        """Send the current data source of the Consolidator to the registered node
+
+        `patch` is the part of the data that was added since the last update.
+        """
+        client = cast("BaseClient", self.client)
+        self.updated = True
+        data_source = self.consolidator.get_data_source()
+        # Get and set the ID of the existing DataSource record
+        data_source.id = client.data_sources()[0].id
+
+        # Backompatibility: if the server is older than 0.2.4,
+        # it can not accept the "properties" field in the data source.
+        # This can be removed in later releases.
+        if Version(client.context.server_info.library_version) < Version("0.2.4"):
+            data_source = {
+                k: v for k, v in asdict(data_source).items() if k != "properties"
+            }
+
+        for attempt in retry_context():
+            with attempt:
+                handle_error(
+                    client.context.http_client.put(
+                        client.uri.replace("/metadata/", "/data_source/", 1),
+                        content=safe_json_dump({"data_source": data_source}),
+                        params={
+                            "patch_shape": ",".join(map(str, patch.shape)),
+                            "patch_offset": ",".join(map(str, patch.offset)),
+                        },
+                    )
+                )
+
 
 class _RunWriter(DocumentRouter):
     def __init__(
@@ -1017,46 +1065,6 @@ class _RunWriter(DocumentRouter):
             with attempt:
                 df_client.append_partition(0, table)
 
-    def _update_data_source_for_node(
-        self, node: BaseClient, data_source: DataSource, patch: Patch | None = None
-    ):
-        """Update DataSource of the node in Tiled corresponding to the StreamResource"""
-        with self._traced(
-            "btp.data_source.update",
-            data_key=node.item["id"],
-            patch_shape=patch.shape if patch else None,
-        ):
-            self._do_update_data_source_for_node(node, data_source, patch)
-
-    def _do_update_data_source_for_node(
-        self, node: BaseClient, data_source: DataSource, patch: Patch | None = None
-    ):
-        # Get and set the ID of the existing DataSource record
-        data_source.id = node.data_sources()[0].id
-
-        # Backompatibility: if the server is older than 0.2.4,
-        # it can not accept the "properties" field in the data source.
-        # This can be removed in later releases.
-        if Version(node.context.server_info.library_version) < Version("0.2.4"):
-            data_source = {
-                k: v for k, v in asdict(data_source).items() if k != "properties"
-            }
-
-        for attempt in retry_context():
-            with attempt:
-                handle_error(
-                    node.context.http_client.put(
-                        node.uri.replace("/metadata/", "/data_source/", 1),
-                        content=safe_json_dump({"data_source": data_source}),
-                        params={
-                            "patch_shape": ",".join(map(str, patch.shape)),
-                            "patch_offset": ",".join(map(str, patch.offset)),
-                        }
-                        if patch
-                        else None,
-                    )
-                )
-
     def _write_external_data(self, doc: StreamDatum):
         """Register (or update) the external data from StreamDatum in Tiled"""
 
@@ -1353,35 +1361,21 @@ class _RunWriter(DocumentRouter):
         return node
 
     def _register_external_node(self, node: _ExternalNode) -> None:
-        """Register an external data node in Tiled
-
-        The node is created with the current data source and metadata of its
-        Consolidator.
-        """
-        consolidator = node.consolidator
-        data_source = consolidator.get_data_source()
-        node.metadata = copy.deepcopy(consolidator.metadata)
         with self._traced(
             "btp.data_source.register",
             stream=node.parent.item["id"],
-            data_key=consolidator.data_key,
-            mimetype=data_source.mimetype,
+            data_key=node.consolidator.data_key,
+            mimetype=node.consolidator.mimetype,
         ):
-            node.client = node.parent.new(
-                key=consolidator.data_key,
-                structure_family=data_source.structure_family,
-                data_sources=[data_source],
-                metadata=node.metadata,
-                specs=[],
-                access_tags=self.access_tags,
-            )
+            node.register(self.access_tags)
 
     def _update_external_node(self, node: _ExternalNode, patch: Patch) -> None:
-        """Update the data source of a registered external data node in Tiled"""
-        node.updated = True
-        self._update_data_source_for_node(
-            cast("BaseClient", node.client), node.consolidator.get_data_source(), patch
-        )
+        with self._traced(
+            "btp.data_source.update",
+            data_key=node.consolidator.data_key,
+            patch_shape=patch.shape,
+        ):
+            node.update(patch)
 
     def stream_datum(self, doc: StreamDatum):
         if self._batch_size <= 1:
