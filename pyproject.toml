@@ -43,7 +43,7 @@ dependencies = [
   "pandas",
   "pyarrow",
   "pytz",
-  "tiled[minimal-client] >=0.2.22",
+  "tiled[minimal-client] >=0.2.26",
   "tzlocal",
   "xarray",
 ]
@@ -93,7 +93,7 @@ test = [
   "redis-json-dict",
   "suitcase-mongo",
   "tifffile",
-  "tiled[server] >=0.2.22",
+  "tiled[server] >=0.2.26",
 ]
 dev = [{ include-group = "test" }]
 docs = [
@@ -132,6 +132,9 @@ scripts.test = "pytest {args}"
 minversion = "6.0"
 addopts = ["-ra", "--showlocals", "--strict-markers", "--strict-config"]
 xfail_strict = true
+markers = [
+  "validation(remote=False): a test of validation, run against servers with and without the validation router (only with it if remote=True)",
+]
 filterwarnings = [
   "error",
   # opentelemetry uses an older importlib_metadata dict API that is deprecated;

@@ -1,11 +1,13 @@
 import contextlib
+import contextvars
 import copy
 import itertools
 import logging
 import math
 from collections import defaultdict, deque, namedtuple
-from collections.abc import Callable
-from dataclasses import asdict
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 import posixpath
 from typing import Any, Optional, cast
 import warnings
@@ -53,7 +55,6 @@ from ._dispatcher import Dispatcher
 from ._json_writer import JSONLinesWriter, JSONDictWriter
 from .consolidators import (
     ConsolidatorBase,
-    DataSource,
     Patch,
     consolidator_factory,
 )
@@ -652,6 +653,74 @@ class RunNormalizer(DocumentRouter):
         self.dispatcher.unsubscribe(token)
 
 
+@dataclass
+class _ExternalData:
+    """The external data of one data_key of a Bluesky event stream, and its node in Tiled
+
+    The node is an array (or bytes) node whose data lives in files that Tiled does
+    not manage. `client` is the Tiled client of that node.
+    """
+
+    consolidator: ConsolidatorBase
+    parent: Container  # the node of the event stream, which contains this node
+    client: BaseClient | None = None  # None until the node is registered in Tiled
+    metadata: dict[str, Any] | None = None  # metadata the node was registered with
+    # True once the data source was updated after registration. Tiled sends such
+    # an update to the websocket subscribers of this node, so the node then has a
+    # live stream that must be closed. A registration is sent to the subscribers
+    # of the parent instead.
+    updated: bool = False
+
+    def register(self, access_tags: list[str] | None) -> None:
+        """Register the node in Tiled
+
+        The node is created with the current data source and metadata of its
+        Consolidator.
+        """
+        data_source = self.consolidator.get_data_source()
+        self.metadata = copy.deepcopy(self.consolidator.metadata)
+        self.client = self.parent.new(
+            key=self.consolidator.data_key,
+            structure_family=data_source.structure_family,
+            data_sources=[data_source],
+            metadata=self.metadata,
+            specs=[],
+            access_tags=access_tags,
+        )
+
+    def update(self, patch: Patch) -> None:
+        """Send the current data source of the Consolidator to the registered node
+
+        `patch` is the part of the data that was added since the last update.
+        """
+        client = cast("BaseClient", self.client)
+        self.updated = True
+        data_source = self.consolidator.get_data_source()
+        # Get and set the ID of the existing DataSource record
+        data_source.id = client.data_sources()[0].id
+
+        # Backompatibility: if the server is older than 0.2.4,
+        # it can not accept the "properties" field in the data source.
+        # This can be removed in later releases.
+        if Version(client.context.server_info.library_version) < Version("0.2.4"):
+            data_source = {
+                k: v for k, v in asdict(data_source).items() if k != "properties"
+            }
+
+        for attempt in retry_context():
+            with attempt:
+                handle_error(
+                    client.context.http_client.put(
+                        client.uri.replace("/metadata/", "/data_source/", 1),
+                        content=safe_json_dump({"data_source": data_source}),
+                        params={
+                            "patch_shape": ",".join(map(str, patch.shape)),
+                            "patch_offset": ",".join(map(str, patch.offset)),
+                        },
+                    )
+                )
+
+
 class _RunWriter(DocumentRouter):
     def __init__(
         self,
@@ -660,6 +729,8 @@ class _RunWriter(DocumentRouter):
         max_array_size: int = MAX_ARRAY_SIZE,
         validate: bool = False,
         ignore_errors: Optional[list[str]] = None,
+        streaming: bool = True,
+        max_workers: int = 1,
     ):
         """Write documents from a single Bluesky Run into Tiled.
 
@@ -675,6 +746,8 @@ class _RunWriter(DocumentRouter):
 
         client : BaseClient
             The Tiled client to use for writing the data.
+
+        See `TiledWriter` for the other parameters.
         """
 
         self.client = client
@@ -682,7 +755,6 @@ class _RunWriter(DocumentRouter):
         self._desc_nodes: dict[
             str, Container
         ] = {}  # references to the descriptor nodes by their uid's and names
-        self._sres_nodes: dict[str, BaseClient] = {}
         self._internal_tables: dict[
             str, DataFrameClient
         ] = {}  # references to the internal tables by desc_names
@@ -690,7 +762,10 @@ class _RunWriter(DocumentRouter):
             str, ArrayClient
         ] = {}  # refs to the internal arrays by desc_name/data_key
         self._stream_resource_cache: dict[str, StreamResource] = {}
-        self._consolidators: dict[str, ConsolidatorBase] = {}
+        # External data by `full_data_key` (desc_name + data_key), and the
+        # `full_data_key` of each StreamResource by its uid.
+        self._external_data: dict[str, _ExternalData] = {}
+        self._full_data_keys: dict[str, str] = {}
         self._internal_data_cache: dict[str, list[dict[str, Any]]] = defaultdict(list)
         # sres_uid : (concatenated) StreamDatum
         self._external_data_cache: dict[str, StreamDatum] = {}
@@ -704,6 +779,8 @@ class _RunWriter(DocumentRouter):
         self._batch_size: int = batch_size
         self._max_array_size: int = max_array_size  # Max array size in SQL
         self._validate: bool = validate
+        self._streaming: bool = streaming
+        self._max_workers: int = max_workers
         self.ignore_errors = ignore_errors or []
         self.data_keys: dict[str, DataKey] = {}
         self.access_tags: list[str] | None = None
@@ -737,6 +814,24 @@ class _RunWriter(DocumentRouter):
                     yield
         finally:
             self._in_traced_operation = False
+
+    def _for_each(self, func: Callable[[Any], Any], items: Iterable[Any]) -> list[Any]:
+        """Call `func` on each item and return the results in the same order.
+
+        If `max_workers` > 1, the calls run concurrently in threads. Each call runs
+        in a copy of the current context, so its spans join the current trace. All
+        calls run to completion even if one fails; the first error (in item order)
+        is then raised.
+        """
+        items = list(items)
+        if self._max_workers <= 1 or len(items) <= 1:
+            return [func(item) for item in items]
+        with ThreadPoolExecutor(min(self._max_workers, len(items))) as executor:
+            futures = [
+                executor.submit(contextvars.copy_context().run, func, item)
+                for item in items
+            ]
+        return [future.result() for future in futures]
 
     def _internal_dims(
         self, desc_name: str, shape: tuple[int | None, ...]
@@ -974,60 +1069,14 @@ class _RunWriter(DocumentRouter):
             with attempt:
                 df_client.append_partition(0, table)
 
-    def _update_consolidator(self, doc: StreamDatum):
-        """Register the external data from StreamDatum in the Consolidator"""
-
-        sres_uid, desc_uid = doc["stream_resource"], doc["descriptor"]
-        sres_node, consolidator = self.get_sres_node(sres_uid, desc_uid)
-        patch = consolidator.consume_stream_datum(doc)
-        return sres_node, consolidator, patch
-
-    def _update_data_source_for_node(
-        self, node: BaseClient, data_source: DataSource, patch: Patch | None = None
-    ):
-        """Update DataSource of the node in Tiled corresponding to the StreamResource"""
-        with self._traced(
-            "btp.data_source.update",
-            data_key=node.item["id"],
-            patch_shape=patch.shape if patch else None,
-        ):
-            self._do_update_data_source_for_node(node, data_source, patch)
-
-    def _do_update_data_source_for_node(
-        self, node: BaseClient, data_source: DataSource, patch: Patch | None = None
-    ):
-        # Get and set the ID of the existing DataSource record
-        data_source.id = node.data_sources()[0].id
-
-        # Backompatibility: if the server is older than 0.2.4,
-        # it can not accept the "properties" field in the data source.
-        # This can be removed in later releases.
-        if Version(node.context.server_info.library_version) < Version("0.2.4"):
-            data_source = {
-                k: v for k, v in asdict(data_source).items() if k != "properties"
-            }
-
-        for attempt in retry_context():
-            with attempt:
-                handle_error(
-                    node.context.http_client.put(
-                        node.uri.replace("/metadata/", "/data_source/", 1),
-                        content=safe_json_dump({"data_source": data_source}),
-                        params={
-                            "patch_shape": ",".join(map(str, patch.shape)),
-                            "patch_offset": ",".join(map(str, patch.offset)),
-                        }
-                        if patch
-                        else None,
-                    )
-                )
-
     def _write_external_data(self, doc: StreamDatum):
         """Register (or update) the external data from StreamDatum in Tiled"""
 
-        sres_node, consolidator, patch = self._update_consolidator(doc)
-        self._update_data_source_for_node(
-            sres_node, consolidator.get_data_source(), patch
+        external = self._get_external_data(doc["stream_resource"], doc["descriptor"])
+        if external.client is None:
+            self._register_external_data(external)
+        self._update_external_data(
+            external, external.consolidator.consume_stream_datum(doc)
         )
 
     def start(self, doc: RunStart):
@@ -1074,26 +1123,55 @@ class _RunWriter(DocumentRouter):
             self._do_close_stream_tree()
 
     def _do_close_stream_tree(self) -> None:
-        seen_uris: set[str] = set()
-        first_error: Exception | None = None
-        for node in itertools.chain(
-            self._internal_arrays.values(),
-            self._internal_tables.values(),
-            self._sres_nodes.values(),
+        # "Closing" here ends the live (websocket) stream of a node, which tells its
+        # subscribers that no more updates will come. It is unrelated to Bluesky
+        # event streams, which are container nodes in the run.
+        try:
+            # Close the run and all its descendants in one request.
+            cast("Container", self.root_node).close_stream(recursive=True)
+            return
+        except NotImplementedError:
+            # An older server ignores `recursive` and has closed only the run.
+            # Close the other nodes one by one.
+            pass
+        # Data nodes first, then the event stream nodes. Skip external data nodes
+        # that were never updated after registration (see `streaming`): nothing was
+        # sent to their subscribers, and closing them would only start a live
+        # stream. If validation is on, close them all, because validation may have
+        # updated any of them.
+        levels: tuple[Iterable[BaseClient], ...] = (
+            itertools.chain(
+                self._internal_arrays.values(),
+                self._internal_tables.values(),
+                (
+                    external.client
+                    for external in self._external_data.values()
+                    if external.client is not None
+                    and (self._validate or external.updated)
+                ),
+            ),
             self._desc_nodes.values(),
-            (self.root_node,),
-        ):
-            if node.uri in seen_uris:
-                continue
-            seen_uris.add(node.uri)
+        )
+
+        def close(node: BaseClient) -> Exception | None:
             try:
                 node.close_stream()
             except Exception as error:
-                if first_error is None:
-                    first_error = error
                 logger.exception("Failed to close Tiled stream %s", node.uri)
-        if first_error is not None:
-            raise first_error
+                return error
+            return None
+
+        errors = [
+            error
+            for level in levels
+            # Deduplicate: the same node can appear under several keys.
+            for error in self._for_each(
+                close, {node.uri: node for node in level}.values()
+            )
+            if error is not None
+        ]
+        if errors:
+            raise errors[0]
 
     def stop(self, doc: RunStop):
         if self.root_node is None:
@@ -1117,27 +1195,45 @@ class _RunWriter(DocumentRouter):
 
         # Write the cached StreamDatums data.
         # Only update the data_source _once_ per each StreamResource node, even if consuming multiple StreamDatums.
-        updated_node_and_cons: dict[
-            tuple[BaseClient, ConsolidatorBase], list[Patch]
-        ] = defaultdict(list)
+        patches: dict[str, list[Patch]] = defaultdict(list)  # by full_data_key
         for stream_datum_doc in self._external_data_cache.values():
-            sres_node, consolidator, patch = self._update_consolidator(stream_datum_doc)
-            updated_node_and_cons[(sres_node, consolidator)].append(patch)
-        for (sres_node, consolidator), patches in updated_node_and_cons.items():
-            final_patch = Patch.combine_patches(patches)
-            self._update_data_source_for_node(
-                sres_node, consolidator.get_data_source(), patch=final_patch
+            sres_uid = stream_datum_doc["stream_resource"]
+            external = self._get_external_data(sres_uid, stream_datum_doc["descriptor"])
+            if self._streaming and external.client is None:
+                # Register the node empty, so that its data arrives as an update.
+                self._register_external_data(external)
+            patches[self._full_data_keys[sres_uid]].append(
+                external.consolidator.consume_stream_datum(stream_datum_doc)
             )
 
-        # Select unique pairs of (sres_node, consolidator)
-        node_and_cons = {
-            (sres_node, self._consolidators[sres_uid])
-            for sres_uid, sres_node in self._sres_nodes.items()
-        }
-        # If there is any metadata on this consolidator (e.g. `frame_per_point`), update the node
-        for sres_node, consolidator in node_and_cons:
-            if cons_md := consolidator.metadata:
-                sres_node.update_metadata(metadata=cons_md, drop_revision=True)
+        def write_data_source(full_data_key: str) -> None:
+            external = self._external_data[full_data_key]
+            if external.client is None:
+                # Not streaming: register the node once, with its complete data.
+                self._register_external_data(external)
+            else:
+                self._update_external_data(
+                    external, Patch.combine_patches(patches[full_data_key])
+                )
+
+        self._for_each(write_data_source, patches)
+
+        # Update the metadata of a node only if its consolidator's metadata
+        # (e.g. `frame_per_point`) changed since the node was registered.
+        def update_metadata(external: _ExternalData) -> None:
+            cast("BaseClient", external.client).update_metadata(
+                metadata=external.consolidator.metadata, drop_revision=True
+            )
+
+        self._for_each(
+            update_metadata,
+            [
+                external
+                for external in self._external_data.values()
+                if external.client is not None
+                and external.consolidator.metadata != external.metadata
+            ],
+        )
 
         # Write the stop document to the metadata, include notes from the normalizer, if any
         notes = list(dict.fromkeys(doc.pop("_run_normalizer_notes", []) + self.notes))
@@ -1232,70 +1328,61 @@ class _RunWriter(DocumentRouter):
     def stream_resource(self, doc: StreamResource):
         self._stream_resource_cache[doc["uid"]] = doc
 
-    def get_sres_node(
+    def _get_external_data(
         self, sres_uid: str, desc_uid: str | None = None
-    ) -> tuple[BaseClient, ConsolidatorBase]:
-        """Get the Tiled node and the associate Consolidator corresponding to the data_key in StreamResource
+    ) -> _ExternalData:
+        """Get the external data for the data_key of a StreamResource
 
-        If the node does not exist, register it from a cached StreamResource document. Keep a reference to the
-        node and the corresponding Consolidator object. If the node already exists, return the existing one.
-
-        The nodes and consolidators are referenced by both:
-        - sres_uid: the uid of the StreamResource document
-        - desc_name + data_key: the name of the descriptor (stream) and the data_key
+        If the StreamResource is new, create a Consolidator from its cached
+        document. If its data_key already has a Consolidator (from an earlier
+        StreamResource), reuse it; the new data is appended to it. This makes no
+        request to Tiled: the node is registered separately.
         """
 
-        if sres_uid in self._sres_nodes.keys():
-            sres_node = self._sres_nodes[sres_uid]
-            consolidator = self._consolidators[sres_uid]
+        if sres_uid in self._full_data_keys:
+            return self._external_data[self._full_data_keys[sres_uid]]
 
-        elif sres_uid in self._stream_resource_cache.keys():
-            if not desc_uid:
-                raise RuntimeError(
-                    "Descriptor uid must be specified to initialize a Stream Resource node"
-                )
-
-            # Define `full_data_key` as desc_name + _ + data_key to ensure uniqueness across streams
-            sres_doc = self._stream_resource_cache[sres_uid]
-            desc_node = self._desc_nodes[desc_uid]
-            full_data_key = (
-                f"{desc_node.item['id']}_{sres_doc['data_key']}"  # desc_name + data_key
-            )
-
-            # Check if there already exists a Node and a Consolidator for this data_key
-            # i.e. this is an additional StreamResource, whose data should be concatenated with the existing one
-            if full_data_key in self._sres_nodes.keys():
-                sres_node = self._sres_nodes[full_data_key]
-                consolidator = self._consolidators[full_data_key]
-                consolidator.update_from_stream_resource(sres_doc)
-            else:
-                consolidator = consolidator_factory(sres_doc, desc_node.metadata)
-                data_source = consolidator.get_data_source()
-                with self._traced(
-                    "btp.data_source.register",
-                    stream=desc_node.item["id"],
-                    data_key=consolidator.data_key,
-                    mimetype=data_source.mimetype,
-                ):
-                    sres_node = desc_node.new(
-                        key=consolidator.data_key,
-                        structure_family=data_source.structure_family,
-                        data_sources=[data_source],
-                        metadata={},
-                        specs=[],
-                        access_tags=self.access_tags,
-                    )
-
-            self._consolidators[sres_uid] = self._consolidators[full_data_key] = (
-                consolidator
-            )
-            self._sres_nodes[sres_uid] = self._sres_nodes[full_data_key] = sres_node
-        else:
+        if sres_uid not in self._stream_resource_cache:
             raise RuntimeError(
                 f"Stream Resource {sres_uid} is referenced before being received."
             )
+        if not desc_uid:
+            raise RuntimeError(
+                "Descriptor uid must be specified to initialize a Stream Resource node"
+            )
 
-        return sres_node, consolidator
+        # Define `full_data_key` as desc_name + _ + data_key to ensure uniqueness across streams
+        sres_doc = self._stream_resource_cache[sres_uid]
+        desc_node = self._desc_nodes[desc_uid]
+        full_data_key = f"{desc_node.item['id']}_{sres_doc['data_key']}"
+
+        if full_data_key in self._external_data:
+            external = self._external_data[full_data_key]
+            external.consolidator.update_from_stream_resource(sres_doc)
+        else:
+            external = self._external_data[full_data_key] = _ExternalData(
+                consolidator_factory(sres_doc, desc_node.metadata), desc_node
+            )
+        self._full_data_keys[sres_uid] = full_data_key
+
+        return external
+
+    def _register_external_data(self, external: _ExternalData) -> None:
+        with self._traced(
+            "btp.data_source.register",
+            stream=external.parent.item["id"],
+            data_key=external.consolidator.data_key,
+            mimetype=external.consolidator.mimetype,
+        ):
+            external.register(self.access_tags)
+
+    def _update_external_data(self, external: _ExternalData, patch: Patch) -> None:
+        with self._traced(
+            "btp.data_source.update",
+            data_key=external.consolidator.data_key,
+            patch_shape=patch.shape,
+        ):
+            external.update(patch)
 
     def stream_datum(self, doc: StreamDatum):
         if self._batch_size <= 1:
@@ -1337,6 +1424,8 @@ class TiledWriter:
         max_array_size: int = MAX_ARRAY_SIZE,
         validate: Optional[bool] = None,
         ignore_errors: Optional[list[str]] = None,
+        streaming: bool = True,
+        max_workers: int = 1,
     ):
         """Callback for writing metadata and data from Bluesky documents into Tiled.
 
@@ -1379,6 +1468,24 @@ class TiledWriter:
         validate : bool
             If True, validate all data sources before writing to Tiled. This requires the access to the
             files on the client or remote validation endpoint to be enabled on the server.
+        streaming : bool
+            Set to False if no client follows the runs live through Tiled subscriptions, e.g. when
+            migrating existing data. An external data node that is first written at the end of the run
+            (see `batch_size`) is then registered once, with its complete data, instead of being
+            registered empty and updated later. Subscribers are notified of the new node but not of
+            its data, which is why this is not the default. On a Tiled server that cannot close all
+            nodes of a run in one request, clients subscribed to such a node are also not told when
+            the run ends.
+        max_workers : int
+            Number of threads used to write external data nodes at the end of a run (default 1:
+            sequentially). Documents are always processed one at a time, in order. Only the requests
+            triggered by the Stop document for different nodes are sent concurrently, and all of them
+            complete before the Stop document is recorded and subscribers are told that the run has
+            ended. With more than one worker, the nodes of an event stream may be created (and listed
+            by Tiled) in a different order than its data_keys. Do not use more than one worker with a
+            server that uses an in-memory SQLite catalog (as in tests and demos): its requests share
+            one database connection, and concurrent writes can be silently lost. PostgreSQL and
+            file-based SQLite catalogs are safe.
         """
 
         self.client = client.include_data_sources()
@@ -1400,6 +1507,10 @@ class TiledWriter:
             )
         self._validate = bool(validate)
         self.ignore_errors = ignore_errors or []
+        self._streaming = streaming
+        if max_workers < 1:
+            raise ValueError(f"max_workers must be at least 1, not {max_workers}")
+        self._max_workers = max_workers
 
     def _factory(self, name, doc):
         """Factory method to create a callback for writing a single run into Tiled.
@@ -1416,6 +1527,8 @@ class TiledWriter:
             max_array_size=self._max_array_size,
             validate=self._validate,
             ignore_errors=self.ignore_errors,
+            streaming=self._streaming,
+            max_workers=self._max_workers,
         )
 
         if self._normalizer:
@@ -1447,6 +1560,8 @@ class TiledWriter:
         batch_size: int = BATCH_SIZE,
         max_array_size: int = MAX_ARRAY_SIZE,
         validate: Optional[bool] = None,
+        streaming: bool = True,
+        max_workers: int = 1,
         **kwargs,
     ):
         client = from_uri(uri, **kwargs)
@@ -1459,6 +1574,8 @@ class TiledWriter:
             batch_size=batch_size,
             max_array_size=max_array_size,
             validate=validate,
+            streaming=streaming,
+            max_workers=max_workers,
         )
 
     @classmethod
@@ -1473,6 +1590,8 @@ class TiledWriter:
         batch_size: int = BATCH_SIZE,
         max_array_size: int = MAX_ARRAY_SIZE,
         validate: Optional[bool] = None,
+        streaming: bool = True,
+        max_workers: int = 1,
         **kwargs,
     ):
         client = from_profile(profile, **kwargs)
@@ -1485,6 +1604,8 @@ class TiledWriter:
             batch_size=batch_size,
             max_array_size=max_array_size,
             validate=validate,
+            streaming=streaming,
+            max_workers=max_workers,
         )
 
     def __call__(self, name, doc):

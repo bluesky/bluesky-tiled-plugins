@@ -1,14 +1,18 @@
 import asyncio
+import queue
 from pathlib import Path
 
 import httpx2
 import numpy as np
 import pytest
+import tiled.catalog
 from examples.render import render_templated_documents
 from tiled.adapters.hdf5 import HDF5ArrayAdapter
+from tiled.client import Context, from_context
 from tiled.client.array import ArrayClient
 from tiled.client.dataframe import DataFrameClient
 from tiled.structures.array import ArrayStructure, BuiltinDtype
+from tiled.server.app import build_app
 from tiled.structures.data_source import Asset, DataSource, Management
 from tiled.utils import ensure_uri
 
@@ -192,6 +196,7 @@ def test_validate_reading_table_success(client):
     assert validate_reading(table_client) is None
 
 
+@pytest.mark.validation
 @pytest.mark.filterwarnings(
     "ignore",
     category=UserWarning,
@@ -222,6 +227,7 @@ def test_validate_bluesky_run_success(client, external_assets_folder):
     assert client[uid].metadata.get("notes") is None
 
 
+@pytest.mark.validation
 @pytest.mark.filterwarnings(
     "ignore",
     category=UserWarning,
@@ -282,6 +288,7 @@ def test_validate_bluesky_run_failure(
     assert notes_after == notes_before
 
 
+@pytest.mark.validation
 @pytest.mark.filterwarnings(
     "ignore",
     category=UserWarning,
@@ -327,16 +334,12 @@ def test_validate_notes_dedupe_on_repeat_with_ignored_errors(
 
 
 @pytest.fixture
-def remote_validation(client):
-    """Skip the test if the server has no remote validation endpoint."""
-    response = client.context.http_client.get("/custom/validate/")
-    if response.status_code == httpx2.codes.NOT_FOUND:
-        pytest.skip("Requires the remote validation router.")
-
-
-@pytest.fixture
 def invalid_run_uid(client, external_assets_folder):
     """A run with a wrong shape declared for the data key `primary/det-key2`."""
+    return _write_invalid_run(client, external_assets_folder)
+
+
+def _write_invalid_run(client, external_assets_folder):
     tw = TiledWriter(client, validate=False)
     for item in render_templated_documents(
         "external_assets.json", external_assets_folder
@@ -350,9 +353,8 @@ def invalid_run_uid(client, external_assets_folder):
     return uid
 
 
-def test_validate_remote_stream_and_data_key(
-    client, invalid_run_uid, remote_validation, monkeypatch
-):
+@pytest.mark.validation(remote=True)
+def test_validate_remote_stream_and_data_key(client, invalid_run_uid, monkeypatch):
     """The server validates a run, a stream or a data key, off its event loop."""
     uid = invalid_run_uid
 
@@ -399,6 +401,52 @@ def test_validate_remote_stream_and_data_key(
     assert post(client.write_array([1, 2, 3]).item["id"], fix=True)[0] == 400
 
 
+@pytest.fixture
+def streaming_client(tmp_path):
+    """A client connected to a server with remote validation and a streaming cache."""
+    catalog = tiled.catalog.in_memory(
+        writable_storage={
+            "filesystem": str(tmp_path),
+            "sql": f"duckdb:///{tmp_path}/test.db",
+        },
+        readable_storage=[str(tmp_path.parent)],
+        cache_config={"uri": "memory://", "data_ttl": 60, "seq_ttl": 60},
+    )
+    app = build_app(catalog, include_routers=[validator_router_module.router])
+    with Context.from_app(app) as context:
+        yield from_context(context)
+
+
+@pytest.mark.filterwarnings("ignore:Structure validation:UserWarning")
+def test_validate_remote_closes_the_stream_it_updates(
+    streaming_client, external_assets_folder
+):
+    """When validation fixes a data source, the server sends the update to the
+    node's subscribers and then closes the node's live stream."""
+    client = streaming_client
+    uid = _write_invalid_run(client, external_assets_folder)
+    updates, closed = queue.Queue(), queue.Queue()
+
+    def on_update(update):
+        updates.put(update)
+
+    def on_closed(subscription):
+        closed.put(subscription)
+
+    # The writer already closed every node of the run; subscribe to what follows.
+    subscription = client[uid]["primary"].base["det-key2"].subscribe()
+    subscription.new_data.add_callback(on_update)
+    subscription.stream_closed.add_callback(on_closed)
+    subscription.start_in_thread()
+    try:
+        assert client[uid].validate()
+        assert updates.get(timeout=5).shape == (3, 13, 17)
+        assert closed.get(timeout=5) is subscription
+    finally:
+        subscription.disconnect()
+
+
+@pytest.mark.validation(remote=True)
 @pytest.mark.filterwarnings("ignore:Structure validation:UserWarning")
 @pytest.mark.parametrize(
     "stream, kwargs, expected",
@@ -414,7 +462,7 @@ def test_validate_remote_stream_and_data_key(
     ],
 )
 def test_validate_run_stream_or_data_keys(
-    client, invalid_run_uid, remote_validation, monkeypatch, stream, kwargs, expected
+    client, invalid_run_uid, monkeypatch, stream, kwargs, expected
 ):
     """The clients of a run and of a stream request validation by the server."""
     uid = invalid_run_uid
@@ -441,6 +489,7 @@ def test_validate_run_stream_or_data_keys(
     assert any("Fixed shape mismatch" in note for note in client[uid].metadata["notes"])
 
 
+@pytest.mark.validation
 @pytest.mark.filterwarnings("ignore:Fixed:UserWarning")
 def test_validate_handles_server_responses(client, invalid_run_uid, monkeypatch):
     """The clients report what the server responds, without validating themselves."""

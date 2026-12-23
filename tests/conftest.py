@@ -51,7 +51,40 @@ def catalog(tmp_path_factory):
     )
 
 
-@pytest.fixture(scope="module", params=[{}, {"include_routers": [validator_router]}])
+# Servers without and with the router for remote validation.
+APP_KWARGS = {
+    "no-router": {},
+    "validation-router": {"include_routers": [validator_router]},
+}
+
+
+def pytest_generate_tests(metafunc):
+    """Choose the servers that a test runs against.
+
+    The validation router only matters to tests of validation. Mark those with
+    `@pytest.mark.validation` to run them against both servers, or with
+    `@pytest.mark.validation(remote=True)` to run them only against the server
+    that has the router. All other tests run once, without the router.
+    """
+    if "app" not in metafunc.fixturenames:
+        return
+    marker = metafunc.definition.get_closest_marker("validation")
+    if marker is None:
+        names = ["no-router"]
+    elif marker.kwargs.get("remote"):
+        names = ["validation-router"]
+    else:
+        names = list(APP_KWARGS)
+    metafunc.parametrize(
+        "app",
+        [APP_KWARGS[name] for name in names],
+        ids=names,
+        indirect=True,
+        scope="module",
+    )
+
+
+@pytest.fixture(scope="module")
 def app(catalog, request):
     serialization_registry = copy.deepcopy(default_serialization_registry)
     serialization_registry.register(
