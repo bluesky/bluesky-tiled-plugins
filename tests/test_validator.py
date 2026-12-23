@@ -196,6 +196,7 @@ def test_validate_reading_table_success(client):
     assert validate_reading(table_client) is None
 
 
+@pytest.mark.validation
 @pytest.mark.filterwarnings(
     "ignore",
     category=UserWarning,
@@ -226,6 +227,7 @@ def test_validate_bluesky_run_success(client, external_assets_folder):
     assert client[uid].metadata.get("notes") is None
 
 
+@pytest.mark.validation
 @pytest.mark.filterwarnings(
     "ignore",
     category=UserWarning,
@@ -286,6 +288,7 @@ def test_validate_bluesky_run_failure(
     assert notes_after == notes_before
 
 
+@pytest.mark.validation
 @pytest.mark.filterwarnings(
     "ignore",
     category=UserWarning,
@@ -331,14 +334,6 @@ def test_validate_notes_dedupe_on_repeat_with_ignored_errors(
 
 
 @pytest.fixture
-def remote_validation(client):
-    """Skip the test if the server has no remote validation endpoint."""
-    response = client.context.http_client.get("/custom/validate/")
-    if response.status_code == httpx2.codes.NOT_FOUND:
-        pytest.skip("Requires the remote validation router.")
-
-
-@pytest.fixture
 def invalid_run_uid(client, external_assets_folder):
     """A run with a wrong shape declared for the data key `primary/det-key2`."""
     return _write_invalid_run(client, external_assets_folder)
@@ -358,9 +353,8 @@ def _write_invalid_run(client, external_assets_folder):
     return uid
 
 
-def test_validate_remote_stream_and_data_key(
-    client, invalid_run_uid, remote_validation, monkeypatch
-):
+@pytest.mark.validation(remote=True)
+def test_validate_remote_stream_and_data_key(client, invalid_run_uid, monkeypatch):
     """The server validates a run, a stream or a data key, off its event loop."""
     uid = invalid_run_uid
 
@@ -452,6 +446,7 @@ def test_validate_remote_closes_the_stream_it_updates(
         subscription.disconnect()
 
 
+@pytest.mark.validation(remote=True)
 @pytest.mark.filterwarnings("ignore:Structure validation:UserWarning")
 @pytest.mark.parametrize(
     "stream, kwargs, expected",
@@ -467,7 +462,7 @@ def test_validate_remote_closes_the_stream_it_updates(
     ],
 )
 def test_validate_run_stream_or_data_keys(
-    client, invalid_run_uid, remote_validation, monkeypatch, stream, kwargs, expected
+    client, invalid_run_uid, monkeypatch, stream, kwargs, expected
 ):
     """The clients of a run and of a stream request validation by the server."""
     uid = invalid_run_uid
@@ -494,6 +489,7 @@ def test_validate_run_stream_or_data_keys(
     assert any("Fixed shape mismatch" in note for note in client[uid].metadata["notes"])
 
 
+@pytest.mark.validation
 @pytest.mark.filterwarnings("ignore:Fixed:UserWarning")
 def test_validate_handles_server_responses(client, invalid_run_uid, monkeypatch):
     """The clients report what the server responds, without validating themselves."""

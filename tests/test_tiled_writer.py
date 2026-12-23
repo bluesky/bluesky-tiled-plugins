@@ -600,6 +600,7 @@ def test_data_source_patching(
         assert actual_patch_offsets == expected_patch_offsets
 
 
+@pytest.mark.validation
 @pytest.mark.filterwarnings(
     "ignore:The .validate. argument of TiledWriter is deprecated:DeprecationWarning"
 )
@@ -649,6 +650,7 @@ def test_validate_external_data(client, external_assets_folder, error_type, vali
         assert run["primary"]["det-key2"].structure().dims == ("time", "dim_2", "dim_3")
 
 
+@pytest.mark.validation
 @pytest.mark.parametrize(
     "ignore_errors",
     (
@@ -697,6 +699,7 @@ def test_ignore_validation_errors(client, external_assets_folder, ignore_errors)
         client[uid]["primary"].read()
 
 
+@pytest.mark.validation
 @pytest.mark.parametrize("ignore_errors", (None, ["FileNotFoundError"]))
 @pytest.mark.parametrize("fname", ["internal_events", "external_assets"])
 def test_validate_reading(client, external_assets_folder, fname, ignore_errors):
@@ -758,6 +761,7 @@ def test_slice_and_squeeze(client, external_assets_folder, squeeze):
     assert client[uid]["primary"].read() is not None
 
 
+@pytest.mark.validation
 @pytest.mark.filterwarnings(
     "ignore:The .validate. argument of TiledWriter is deprecated:DeprecationWarning"
 )
@@ -1467,6 +1471,7 @@ def test_large_internal_table_split_into_multiple_nodes(client, monkeypatch):
         assert float(dataset[k].values[0]) == float(i)
 
 
+@pytest.mark.validation
 @pytest.mark.parametrize("corrupt_uri", [False, True])
 @pytest.mark.filterwarnings("ignore::UserWarning")
 @pytest.mark.filterwarnings(
