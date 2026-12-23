@@ -659,7 +659,7 @@ class _ExternalNode:
     """The external data of one data_key of a Bluesky event stream, and its node in Tiled"""
 
     consolidator: ConsolidatorBase
-    desc_node: Container  # the node of the event stream, which contains this node
+    parent: Container  # the node of the event stream, which contains this node
     client: BaseClient | None = None  # None until the node is registered in Tiled
     metadata: dict[str, Any] | None = None  # metadata the node was registered with
     # True once the data source was updated after registration. Tiled sends such
@@ -1363,11 +1363,11 @@ class _RunWriter(DocumentRouter):
         node.metadata = copy.deepcopy(consolidator.metadata)
         with self._traced(
             "btp.data_source.register",
-            stream=node.desc_node.item["id"],
+            stream=node.parent.item["id"],
             data_key=consolidator.data_key,
             mimetype=data_source.mimetype,
         ):
-            node.client = node.desc_node.new(
+            node.client = node.parent.new(
                 key=consolidator.data_key,
                 structure_family=data_source.structure_family,
                 data_sources=[data_source],
