@@ -654,8 +654,12 @@ class RunNormalizer(DocumentRouter):
 
 
 @dataclass
-class _ExternalNode:
-    """The external data of one data_key of a Bluesky event stream, and its node in Tiled"""
+class _ExternalData:
+    """The external data of one data_key of a Bluesky event stream, and its node in Tiled
+
+    The node is an array (or bytes) node whose data lives in files that Tiled does
+    not manage. `client` is the Tiled client of that node.
+    """
 
     consolidator: ConsolidatorBase
     parent: Container  # the node of the event stream, which contains this node
@@ -760,7 +764,7 @@ class _RunWriter(DocumentRouter):
         self._stream_resource_cache: dict[str, StreamResource] = {}
         # External data by `full_data_key` (desc_name + data_key), and the
         # `full_data_key` of each StreamResource by its uid.
-        self._external_nodes: dict[str, _ExternalNode] = {}
+        self._external: dict[str, _ExternalData] = {}
         self._full_data_keys: dict[str, str] = {}
         self._internal_data_cache: dict[str, list[dict[str, Any]]] = defaultdict(list)
         # sres_uid : (concatenated) StreamDatum
@@ -1068,10 +1072,10 @@ class _RunWriter(DocumentRouter):
     def _write_external_data(self, doc: StreamDatum):
         """Register (or update) the external data from StreamDatum in Tiled"""
 
-        node = self._get_external_node(doc["stream_resource"], doc["descriptor"])
-        if node.client is None:
-            self._register_external_node(node)
-        self._update_external_node(node, node.consolidator.consume_stream_datum(doc))
+        external = self._get_external(doc["stream_resource"], doc["descriptor"])
+        if external.client is None:
+            self._register_external(external)
+        self._update_external(external, external.consolidator.consume_stream_datum(doc))
 
     def start(self, doc: RunStart):
         self._span = tracer.start_span(
@@ -1138,9 +1142,10 @@ class _RunWriter(DocumentRouter):
                 self._internal_arrays.values(),
                 self._internal_tables.values(),
                 (
-                    node.client
-                    for node in self._external_nodes.values()
-                    if node.client is not None and (self._validate or node.updated)
+                    external.client
+                    for external in self._external.values()
+                    if external.client is not None
+                    and (self._validate or external.updated)
                 ),
             ),
             self._desc_nodes.values(),
@@ -1191,40 +1196,40 @@ class _RunWriter(DocumentRouter):
         patches: dict[str, list[Patch]] = defaultdict(list)  # by full_data_key
         for stream_datum_doc in self._external_data_cache.values():
             sres_uid = stream_datum_doc["stream_resource"]
-            node = self._get_external_node(sres_uid, stream_datum_doc["descriptor"])
-            if self._streaming and node.client is None:
+            external = self._get_external(sres_uid, stream_datum_doc["descriptor"])
+            if self._streaming and external.client is None:
                 # Register the node empty, so that its data arrives as an update.
-                self._register_external_node(node)
+                self._register_external(external)
             patches[self._full_data_keys[sres_uid]].append(
-                node.consolidator.consume_stream_datum(stream_datum_doc)
+                external.consolidator.consume_stream_datum(stream_datum_doc)
             )
 
         def write_data_source(full_data_key: str) -> None:
-            node = self._external_nodes[full_data_key]
-            if node.client is None:
+            external = self._external[full_data_key]
+            if external.client is None:
                 # Not streaming: register the node once, with its complete data.
-                self._register_external_node(node)
+                self._register_external(external)
             else:
-                self._update_external_node(
-                    node, Patch.combine_patches(patches[full_data_key])
+                self._update_external(
+                    external, Patch.combine_patches(patches[full_data_key])
                 )
 
         self._for_each(write_data_source, patches)
 
         # Update the metadata of a node only if its consolidator's metadata
         # (e.g. `frame_per_point`) changed since the node was registered.
-        def update_metadata(node: _ExternalNode) -> None:
-            cast("BaseClient", node.client).update_metadata(
-                metadata=node.consolidator.metadata, drop_revision=True
+        def update_metadata(external: _ExternalData) -> None:
+            cast("BaseClient", external.client).update_metadata(
+                metadata=external.consolidator.metadata, drop_revision=True
             )
 
         self._for_each(
             update_metadata,
             [
-                node
-                for node in self._external_nodes.values()
-                if node.client is not None
-                and node.consolidator.metadata != node.metadata
+                external
+                for external in self._external.values()
+                if external.client is not None
+                and external.consolidator.metadata != external.metadata
             ],
         )
 
@@ -1321,9 +1326,9 @@ class _RunWriter(DocumentRouter):
     def stream_resource(self, doc: StreamResource):
         self._stream_resource_cache[doc["uid"]] = doc
 
-    def _get_external_node(
+    def _get_external(
         self, sres_uid: str, desc_uid: str | None = None
-    ) -> _ExternalNode:
+    ) -> _ExternalData:
         """Get the external data for the data_key of a StreamResource
 
         If the StreamResource is new, create a Consolidator from its cached
@@ -1333,7 +1338,7 @@ class _RunWriter(DocumentRouter):
         """
 
         if sres_uid in self._full_data_keys:
-            return self._external_nodes[self._full_data_keys[sres_uid]]
+            return self._external[self._full_data_keys[sres_uid]]
 
         if sres_uid not in self._stream_resource_cache:
             raise RuntimeError(
@@ -1349,33 +1354,33 @@ class _RunWriter(DocumentRouter):
         desc_node = self._desc_nodes[desc_uid]
         full_data_key = f"{desc_node.item['id']}_{sres_doc['data_key']}"
 
-        if full_data_key in self._external_nodes:
-            node = self._external_nodes[full_data_key]
-            node.consolidator.update_from_stream_resource(sres_doc)
+        if full_data_key in self._external:
+            external = self._external[full_data_key]
+            external.consolidator.update_from_stream_resource(sres_doc)
         else:
-            node = self._external_nodes[full_data_key] = _ExternalNode(
+            external = self._external[full_data_key] = _ExternalData(
                 consolidator_factory(sres_doc, desc_node.metadata), desc_node
             )
         self._full_data_keys[sres_uid] = full_data_key
 
-        return node
+        return external
 
-    def _register_external_node(self, node: _ExternalNode) -> None:
+    def _register_external(self, external: _ExternalData) -> None:
         with self._traced(
             "btp.data_source.register",
-            stream=node.parent.item["id"],
-            data_key=node.consolidator.data_key,
-            mimetype=node.consolidator.mimetype,
+            stream=external.parent.item["id"],
+            data_key=external.consolidator.data_key,
+            mimetype=external.consolidator.mimetype,
         ):
-            node.register(self.access_tags)
+            external.register(self.access_tags)
 
-    def _update_external_node(self, node: _ExternalNode, patch: Patch) -> None:
+    def _update_external(self, external: _ExternalData, patch: Patch) -> None:
         with self._traced(
             "btp.data_source.update",
-            data_key=node.consolidator.data_key,
+            data_key=external.consolidator.data_key,
             patch_shape=patch.shape,
         ):
-            node.update(patch)
+            external.update(patch)
 
     def stream_datum(self, doc: StreamDatum):
         if self._batch_size <= 1:
