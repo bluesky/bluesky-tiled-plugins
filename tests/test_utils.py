@@ -1,3 +1,4 @@
+import decimal
 import math
 
 import orjson
@@ -59,6 +60,31 @@ def test_truncate_json_overflow():
         ]
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (float("inf"), 2**53 - 1),
+        (float("-inf"), 1 - 2**53),
+        (1.7976e308, 2**53 - 1),  # the value an infinity was truncated to before
+        (-1.7976e308, 1 - 2**53),
+        (1e300, 2**53 - 1),
+        (2.0**53, 2**53 - 1),
+        (2.0**53 - 1, 2.0**53 - 1),  # the largest float that is left as it is
+        (1.5e15, 1.5e15),
+        (0.5, 0.5),
+    ],
+)
+def test_truncate_json_overflow_large_floats(value, expected):
+    "Infinities and large floats are truncated to the limits of JSON integers"
+    truncated = truncate_json_overflow({"start": {"value": value, "values": [value]}})
+    assert truncated == {"start": {"value": expected, "values": [expected]}}
+
+    # A database may return a JSON number written out in full, without an exponent
+    # (PostgreSQL does); it must still fit in an integer of 64 bits when it is read.
+    written = format(decimal.Decimal(repr(truncated["start"]["value"])), "f")
+    assert orjson.dumps(orjson.loads(written))
 
 
 @pytest.mark.parametrize(
